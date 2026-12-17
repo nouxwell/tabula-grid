@@ -7,8 +7,11 @@ The three packages are versioned together.
 
 ## [Unreleased]
 
+## [0.10.0] — 2026-12-17
+
 A whole sheet in one component, and Excel files read and written in the browser. Found while trying
-the packages in a CRM's import screen.
+the packages in a CRM's import screen. The packages add; nothing that worked changes, but for how the
+keys, the scroll bars and a column selected by its header behave, under Fixed.
 
 ### Added
 
@@ -871,7 +874,8 @@ taken to a backend through the application's own adapters, and kept as a draft.
   gains a `settings` getter. The `checks` cases in `conformance/values.json` are whole rows in
   which `SheetValidator` and nouxwell/tabula's `Tabula::checkRows()` must find the same issues.
 
-[Unreleased]: https://github.com/nouxwell/tabula-grid/compare/v0.9.1...HEAD
+[Unreleased]: https://github.com/nouxwell/tabula-grid/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/nouxwell/tabula-grid/compare/v0.9.1...v0.10.0
 [0.9.1]: https://github.com/nouxwell/tabula-grid/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/nouxwell/tabula-grid/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/nouxwell/tabula-grid/compare/v0.7.1...v0.8.0
