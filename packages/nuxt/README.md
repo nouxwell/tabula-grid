@@ -16,7 +16,8 @@ export default defineNuxtConfig({
 ```
 
 `<TabulaGrid>`, `<TabulaIssues>`, `<TabulaFormulaBar>`, `<TabulaStatusBar>`, `<TabulaPreview>`,
-`<TabulaDraftMapping>`, `<TabulaSheetTabs>` and `<TabulaFind>` from
+`<TabulaDraftMapping>`, `<TabulaSheetTabs>`, `<TabulaFind>`, `<TabulaToolbar>`, `<TabulaFilters>`,
+`<TabulaColumnFill>`, `<TabulaChanges>`, `<TabulaClashes>` and `<TabulaWorkspace>` from
 [@nouxwell/tabula-vue](https://www.npmjs.com/package/@nouxwell/tabula-vue) are then available in
 every page, with their stylesheet. They are drawn in the browser only: the grid measures text and
 reads the clipboard, and a server has neither. The schema, the rows and the checks come from

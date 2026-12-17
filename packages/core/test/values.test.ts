@@ -79,6 +79,17 @@ describe("value settings", () => {
 })
 
 describe("readInput", () => {
+	it("reads a date written with points where the sheet writes other marks", () => {
+		const slashes = defineValueSettings({ datePattern: "d/m/Y" })
+
+		expect(readInput(field("day"), "01.12.2026", slashes)).toEqual({ value: "2026-12-01", problem: null })
+		expect(readInput(field("day"), "01/12/2026", slashes)).toEqual({ value: "2026-12-01", problem: null })
+		expect(readInput(field("day"), "31.02.2026", slashes).problem?.code).toBe("not_a_date")
+		// The other way round it may be the month first.
+		expect(readInput(field("day"), "05/03/2026", tr).problem?.code).toBe("not_a_date")
+		expect(formatCell(field("day"), "2026-12-01", slashes)).toBe("01/12/2026")
+	})
+
 	it("keeps text it cannot read, with the problem in nouxwell/tabula's words and params", () => {
 		expect(readInput(field("amount"), " on iki ", tr)).toEqual({
 			value: "on iki",

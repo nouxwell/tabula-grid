@@ -33,7 +33,7 @@ export type {
 	TextField
 } from "./schema.js"
 
-export { RowStore } from "./rows.js"
+export { LOAD_ORIGIN, RowStore } from "./rows.js"
 export type {
 	CellWrite,
 	RemovedRow,
@@ -47,7 +47,7 @@ export type {
 	TransactOptions
 } from "./rows.js"
 
-export { REDO_ORIGIN, UNDO_ORIGIN, UndoHistory } from "./history.js"
+export { GROW_ORIGIN, REDO_ORIGIN, UNDO_ORIGIN, UndoHistory } from "./history.js"
 export type { HistoryStep, UndoHistoryOptions } from "./history.js"
 
 export { LOOKUP_ORIGIN, LookupResolver, lookupFills } from "./lookup.js"
@@ -113,8 +113,16 @@ export {
 export { fillValues } from "./fill.js"
 export { adjustValue, isAdjustable } from "./adjust.js"
 export type { Adjustment } from "./adjust.js"
-export { rowsChanged, SheetChanges } from "./changes.js"
-export type { ChangeSummary, SheetChangesOptions } from "./changes.js"
+export { patchClashes, REFRESH_ORIGIN, RESTORE_ORIGIN, rowsChanged, SheetChanges } from "./changes.js"
+export type {
+	CellChange,
+	CellClash,
+	ChangeSummary,
+	RefreshOptions,
+	RowPatch,
+	SheetChangesOptions,
+	SheetRefresh
+} from "./changes.js"
 export { breaksCheck, checkFields, COMPARISONS, CONDITION_OPS, conditionHolds, rowsBreaking } from "./checks.js"
 export type {
 	CheckInput,
@@ -322,3 +330,22 @@ export type {
 	ColumnLayout,
 	ColumnSizing
 } from "./columns.js"
+
+export { carry, planColumnFill } from "./columnFill.js"
+export type { ColumnFillOptions, ColumnFillPlan, ColumnFillSource } from "./columnFill.js"
+
+export { SheetIssues } from "./sheetIssues.js"
+export type { ReportedIssue } from "./sheetIssues.js"
+
+export { CellChecks, CHECK_SOURCE } from "./cellChecks.js"
+export type { CellChecksOptions, CheckAdapter, CheckedRow } from "./cellChecks.js"
+
+export { readCellRows, readSheetFile, SEEN_SHEET, SHEET_FILE_FIRST_ROW, writeSheetFile } from "./workbookFile.js"
+export type {
+	CellRow,
+	SheetFile,
+	SheetFileOptions,
+	SheetFileWriteOptions,
+	XlsxBook,
+	XlsxModule
+} from "./workbookFile.js"

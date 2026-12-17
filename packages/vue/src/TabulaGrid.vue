@@ -3,6 +3,7 @@ import {
 	adjustValue,
 	arrangeColumns,
 	autoColumnWidth,
+	carry as carryValue,
 	clampColumnWidth,
 	distinctValues,
 	editText,
@@ -12,9 +13,13 @@ import {
 	formulaParts,
 	formulaSheets,
 	hasRange,
+	isBlankRow,
 	headerDisplayText,
 	isFormulaError,
 	isLookupValue,
+	GROW_ORIGIN,
+	LOAD_ORIGIN,
+	LOOKUP_ORIGIN,
 	lookupFills,
 	mergeColumnFormats,
 	parseFormula,
@@ -81,6 +86,8 @@ import {
 	type PropType
 } from "vue"
 import { columnName, parseAddress } from "./address.js"
+import ClearableInput from "./ClearableInput.vue"
+import { fixedOrigin } from "./fixed.js"
 import FormulaHelp from "./FormulaHelp.vue"
 import {
 	entryHelp,
@@ -95,7 +102,16 @@ import ScrollThumbs from "./ScrollThumbs.vue"
 import { alignmentOf } from "./alignment.js"
 import { GRID_TEXT, issueText, type GridLocale } from "./messages.js"
 import { horizontalPadding, textMeasurer, type Measure } from "./measure.js"
-import type { ActiveCell, GridMenuItem, GridPosition, GridTheme, SelectedCells } from "./types.js"
+import {
+	previewKey,
+	type ActiveCell,
+	type ArrivingRows,
+	type ColumnSource,
+	type GridMenuItem,
+	type GridPosition,
+	type GridTheme,
+	type SelectedCells
+} from "./types.js"
 
 const props = defineProps({
 	/** The module schema: which columns there are, in which order, and what each may hold. */
@@ -192,6 +208,18 @@ const props = defineProps({
 	 */
 	newRow: { type: Boolean, default: false },
 	/**
+	 * No rows but those there are, such as a sheet over a list of records: none is added by the menus,
+	 * the keys or a paste running past the last one. Rows can still be taken out.
+	 */
+	fixedRows: { type: Boolean, default: false },
+	/**
+	 * More of the sheet's rows are still coming, `done` of `total` here already. Cells can be typed into
+	 * meanwhile; a sort, a filter, and anything that goes down to the last row, such as a fill or a copy
+	 * of a whole column, waits for all of them and says why. A column selected meanwhile takes in those
+	 * that come. Null once they are all here.
+	 */
+	arriving: { type: Object as PropType<ArrivingRows | null>, default: null },
+	/**
 	 * A few words on each sheet the formulas read with SHEET, by its name, such as when the values
 	 * read from it were saved: a cell worked out from that sheet says them in its tooltip.
 	 */
@@ -200,7 +228,17 @@ const props = defineProps({
 	 * The workbook's sheets, for SHEET in a formula typed into a cell with "=", such as the
 	 * `FormulaEngine`'s. Left out, SHEET there is `#REF!`.
 	 */
-	sheets: { type: Object as PropType<FormulaSheets>, default: undefined }
+	sheets: { type: Object as PropType<FormulaSheets>, default: undefined },
+	/**
+	 * Where a column's values are picked from, by field key, such as the application's list of
+	 * accounts: a mark in its header, and the name and how many there are in its tooltip.
+	 */
+	sources: { type: Object as PropType<Readonly<Record<string, ColumnSource>>>, default: undefined },
+	/**
+	 * Values shown in cells without being in them, such as what filling a column would write: the
+	 * text, by `previewKey(rowId, field)`. Drawn in a colour of their own.
+	 */
+	preview: { type: Object as PropType<ReadonlyMap<string, string>>, default: undefined }
 })
 
 const emit = defineEmits<{
@@ -208,6 +246,8 @@ const emit = defineEmits<{
 	menu: [key: string]
 	/** Ctrl+H was pressed in the grid: the host opens its find and replace. */
 	find: []
+	/** A formula was typed into one cell and its result written: the rest of the column may want it too. */
+	entered: [entry: { readonly rowId: string; readonly field: string; readonly text: string }]
 }>()
 
 /** Widths the user set by dragging or fitting, by field key. Bind it with v-model to keep them. */
@@ -234,14 +274,16 @@ const HEADER_HEIGHT = 32
 const LETTER_GAP = 6
 /** The link drawn in the header of a column a record fills, with its gap. */
 const LINK_ROOM = 18
+/** The arrow at the right of a cell picked from a list: what a press there takes, and the text keeps clear of. */
+const PICK_ROOM = 22
 const OVERSCAN_ROWS = 6
 const OVERSCAN_COLS = 2
 /** Room kept free at a header's right edge for the handle that resizes the column. */
 const RESIZE_HANDLE = 6
 /** How many rows fitting a column to its contents looks at, spread over the sheet. */
 const AUTOFIT_SAMPLE = 5000
-/** Room past the last row and column, so the scroll bars drawn over the edges never cover a cell. */
-const SCROLL_ROOM = 10
+/** The strip beside the sheet a scroll bar is in, on each side that scrolls: it covers no cell. */
+const LANE = 12
 /** The editor's padding, border and room for the caret, in pixels. */
 const EDITOR_CHROME = 22
 
@@ -282,6 +324,9 @@ const body = ref<HTMLElement | null>(null)
 const editor = ref<HTMLInputElement | null>(null)
 const headerProbe = ref<HTMLElement | null>(null)
 const suggestionList = ref<HTMLElement | null>(null)
+/** The list with what is over and under it, and the box to search in when it was opened. */
+const picker = ref<HTMLElement | null>(null)
+const pickerInput = ref<InstanceType<typeof ClearableInput> | null>(null)
 const filterList = ref<HTMLElement | null>(null)
 const cellProbe = ref<HTMLElement | null>(null)
 
@@ -297,14 +342,15 @@ const autoWidths = shallowRef<readonly number[]>([])
 /** The width of the column being dragged, kept apart until the drag ends so the model changes once. */
 const liveWidth = shallowRef<{ key: string; width: number } | null>(null)
 
-/** The room the body has across, past the row numbers: what `fit` fills. */
-const bodyWidth = shallowRef(0)
+/** The room there is for the sheet, the scroll bars' strips counted in. */
+const outerSize = shallowRef({ width: 0, height: 0 })
 
 /** Rows' height as drawn: the host's, by the zoom. */
 const rowH = computed(() => Math.max(16, Math.round(props.rowHeight * props.zoom)))
 
-const widths = computed<readonly number[]>(() => {
-	const base = fields.value.map((field, index) => {
+/** The widths asked for or measured, before any room left is shared among them. */
+const baseWidths = computed<readonly number[]>(() =>
+	fields.value.map((field, index) => {
 		const sizing = sizings.value[index] ?? resolveColumnSizing()
 
 		if (liveWidth.value?.key === field.key) {
@@ -320,16 +366,17 @@ const widths = computed<readonly number[]>(() => {
 			? Math.max(autoWidths.value[index] ?? sizing.minWidth, Math.round(sizing.minWidth * props.zoom))
 			: Math.round(clampColumnWidth(manual, sizing) * props.zoom)
 	})
+)
 
-	return props.fit ? fitted(base) : base
-})
+const widths = computed<readonly number[]>(() => (props.fit ? fitted(baseWidths.value) : baseWidths.value))
 
 /**
  * The widths stretched to the body: the room left shared among the columns the user has not sized,
  * each by its width, the last taking what rounding leaves. Nothing changes when there is no room.
  */
 function fitted(base: readonly number[]): readonly number[] {
-	const room = bodyWidth.value - base.reduce((sum, width) => sum + width, 0) - SCROLL_ROOM
+	const room =
+		outerSize.value.width - lanes.value.right - gutterWidth.value - base.reduce((sum, width) => sum + width, 0)
 	const free = fields.value.flatMap((field, index) =>
 		columnWidths.value[field.key] === undefined && liveWidth.value?.key !== field.key ? [index] : []
 	)
@@ -365,9 +412,35 @@ const offsets = computed<readonly number[]>(() => {
 const totalWidth = computed(() => offsets.value[offsets.value.length - 1] ?? 0)
 const pinnedWidth = computed(() => offsets.value[pinnedCount.value] ?? 0)
 const totalHeight = computed(() => rowCount.value * rowH.value)
+/** A row added while others are still coming would end up among them. */
+const noNewRows = computed(() => props.fixedRows || props.arriving !== null)
 /** The row after the last that adds one, when there is one. */
-const newRowHeight = computed(() => (props.newRow && !props.readonly && fields.value.length > 0 ? rowH.value : 0))
-const gutterWidth = computed(() => Math.max(44, String(Math.max(rowCount.value, 1)).length * 8 + 20))
+const newRowHeight = computed(() =>
+	props.newRow && !noNewRows.value && !props.readonly && fields.value.length > 0 ? rowH.value : 0
+)
+/** Wide enough for the last row's number, of those still coming too: the sheet does not move as they do. */
+const gutterWidth = computed(() =>
+	Math.max(44, String(Math.max(rowCount.value, props.arriving?.total ?? 0, 1)).length * 8 + 20)
+)
+
+/**
+ * The strips kept for the scroll bars, on the sides where the sheet is larger than its room: one bar's
+ * strip can be what makes the other side too small.
+ */
+const lanes = computed(() => {
+	const { width, height } = outerSize.value
+
+	if (width === 0 || height === 0) {
+		return { right: 0, bottom: 0 }
+	}
+
+	const across = gutterWidth.value + baseWidths.value.reduce((sum, each) => sum + each, 0)
+	const down = headerHeight.value + totalHeight.value + newRowHeight.value
+	const tall = down > height
+	const wide = across > width - (tall ? LANE : 0)
+
+	return { right: tall || (wide && down > height - LANE) ? LANE : 0, bottom: wide ? LANE : 0 }
+})
 
 const cellStyles = computed(() =>
 	widths.value.map((width, index) => `left:${offsets.value[index] ?? 0}px;width:${width}px`)
@@ -379,12 +452,17 @@ const headerHeight = computed(() => HEADER_HEIGHT)
 /** How each column is drawn over its field's own way, by field key: the user's formats over the defaults. */
 const formats = computed(() => mergeColumnFormats(props.defaultFormats, columns.value.formats))
 
+/** Whether a field's values are picked from a list, which an arrow on its cells opens. */
+function picksFromList(field: FieldSchema | undefined): boolean {
+	return isEditable(field) && (field.type === "options" || (field.type === "lookup" && props.lookups !== undefined))
+}
+
 const cellClasses = computed(() =>
 	fields.value.map(field => {
 		const align = formats.value[field.key]?.align ?? alignmentOf(field)
 		const classes = align === "left" ? "" : `is-${align}`
 
-		return isEditable(field) ? classes : `${classes} is-readonly`
+		return !isEditable(field) ? `${classes} is-readonly` : picksFromList(field) ? `${classes} is-pick` : classes
 	})
 )
 
@@ -484,18 +562,42 @@ function headerTitle(col: number): string | undefined {
 					sheets.map(name => `“${name}”`).join(", ")
 				)
 			: "",
-		lookup ? (GRID_TEXT[props.locale].filledColumn ?? "").replace("{lookup}", lookup) : ""
+		lookup ? (GRID_TEXT[props.locale].filledColumn ?? "").replace("{lookup}", lookup) : "",
+		sourceText(col)
 	]
 		.filter(Boolean)
 		.join("\n")
 }
 
-/** What a header holds past its label's words: the letter before it, and a link or a sheet after it. */
+function sourceOf(col: number): ColumnSource | null {
+	const field = fields.value[col]
+
+	return (field && props.sources?.[field.key]) || null
+}
+
+/** "Kaynak: Hesap planı · 2.240 kayıt": where the column's values are picked from. */
+function sourceText(col: number): string {
+	const source = sourceOf(col)
+	const words = GRID_TEXT[props.locale]
+
+	if (!source) {
+		return ""
+	}
+
+	const from = (words.source ?? "").replace("{source}", source.label)
+
+	return source.count === undefined
+		? from
+		: `${from} · ${(words.sourceCount ?? "").replace("{n}", source.count.toLocaleString(numberLocale()))}`
+}
+
+/** What a header holds past its label's words: the letter before it, and a link, a sheet or a source after it. */
 function headerExtra(col: number, measure: (text: string) => number): number {
 	return (
 		(props.columnLetters ? measure(columnName(col)) + LETTER_GAP : 0) +
 		(fillingLookup(col) === null ? 0 : LINK_ROOM) +
-		(sheetsOf(col).length === 0 ? 0 : LINK_ROOM)
+		(sheetsOf(col).length === 0 ? 0 : LINK_ROOM) +
+		(sourceOf(col) === null ? 0 : LINK_ROOM)
 	)
 }
 
@@ -577,7 +679,7 @@ function autoFit(col: number): void {
 
 	const measureHeader = textMeasurer(headerProbe.value)
 	const measureCell = textMeasurer(cellProbe.value)
-	const cellPadding = horizontalPadding(cellProbe.value)
+	const cellPadding = horizontalPadding(cellProbe.value) + (picksFromList(field) ? PICK_ROOM - 9 : 0)
 	let content =
 		measureHeader(headerText(col)) +
 		horizontalPadding(headerProbe.value) +
@@ -655,8 +757,15 @@ function updateWindow(): void {
 	}
 
 	const { width, height } = bodySize()
+	// With the strips it has now, as the page has them: they follow from this size, not it from them.
+	const outer = {
+		width: element.clientWidth + (Number.parseFloat(element.style.marginRight) || 0),
+		height: element.clientHeight + (Number.parseFloat(element.style.marginBottom) || 0)
+	}
 
-	bodyWidth.value = width
+	if (outer.width !== outerSize.value.width || outer.height !== outerSize.value.height) {
+		outerSize.value = outer
+	}
 
 	const rows = rowCount.value
 	const cols = fields.value.length
@@ -675,10 +784,60 @@ function updateWindow(): void {
 	firstCol.value = cols <= pinned ? pinned : Math.max(pinned, columnAt(left + pinnedWidth.value) - OVERSCAN_COLS)
 	lastCol.value = cols <= pinned ? pinned - 1 : Math.min(cols - 1, columnAt(left + width) + OVERSCAN_COLS)
 
-	// The list under the editor moves with the cell it belongs to.
-	if (listOpen.value) {
-		placeList()
+	followEdit()
+}
+
+/**
+ * What floats by the cell being edited moves with it as the sheet scrolls, and not past the sheet's
+ * edge: a list opened on a cell closes once its cell is out of sight, and what helps with typing
+ * waits out of sight with it.
+ */
+function followEdit(): void {
+	const listed = listOpen.value || panelOpen.value
+
+	if (!editing.value || !(listed || entryField.value)) {
+		return
 	}
+
+	if (editInSight()) {
+		if (listed) {
+			placeList()
+		}
+
+		if (entryField.value) {
+			placeEntry()
+		}
+	} else if (panelOpen.value) {
+		// As leaving the cell does: nothing is written but what was ticked.
+		commitEdit()
+	} else {
+		listPlace.value = null
+
+		if (entryPlace.value?.docked === null) {
+			entryPlace.value = null
+		}
+	}
+}
+
+/** Whether any of the cell being edited shows, under the header and past the pinned columns. */
+function editInSight(): boolean {
+	const element = scroller.value
+	const state = editing.value
+
+	if (!element || !state) {
+		return false
+	}
+
+	const { width, height } = bodySize()
+	const top = state.row * rowH.value - element.scrollTop
+	const left = (offsets.value[state.col] ?? 0) - element.scrollLeft
+	const right = (offsets.value[state.col + 1] ?? 0) - element.scrollLeft
+
+	return (
+		top + rowH.value > 0 &&
+		top < height &&
+		(state.col < pinnedCount.value || (right > pinnedWidth.value && left < width))
+	)
 }
 
 /** Scrolls just far enough for a cell, the moving end of the selection by default, to be fully in view. */
@@ -693,11 +852,22 @@ function reveal(target: CellPosition | null = selection.head): void {
 	const top = target.row * rowH.value
 	const left = offsets.value[target.col] ?? 0
 	const right = offsets.value[target.col + 1] ?? left
+	// With the last row, the strip under it that adds more.
+	const bottom = top + rowH.value + (target.row === rowCount.value - 1 ? newRowHeight.value : 0)
 
 	if (top < element.scrollTop) {
 		element.scrollTop = top
-	} else if (top + rowH.value > element.scrollTop + height) {
-		element.scrollTop = top + rowH.value - height
+	} else if (bottom > element.scrollTop + height) {
+		const to = Math.min(top, bottom - height)
+
+		element.scrollTop = to
+
+		// A row added just now is not in the page yet, and the sheet scrolls no further than the page goes.
+		if (element.scrollTop < Math.floor(to)) {
+			void nextTick(() => {
+				element.scrollTop = to
+			})
+		}
 	}
 
 	// A pinned column is always in view; one that scrolls must clear the pinned ones.
@@ -724,6 +894,17 @@ function text(row: number, col: number): string {
 	const field = fields.value[col]
 
 	if (rowId === undefined || field === undefined) {
+		return ""
+	}
+
+	const previewed = props.preview?.get(previewKey(rowId, field.key))
+
+	if (previewed !== undefined) {
+		return previewed
+	}
+
+	// A row nobody typed into has nothing worked out to show yet, such as a zero.
+	if (field.formula !== null && isBlankRow(schema.value, key => store.value.get(rowId, key))) {
 		return ""
 	}
 
@@ -938,12 +1119,40 @@ function selectedFields(): string[] {
 	return area ? fields.value.slice(area.left, area.right + 1).map(field => field.key) : []
 }
 
+/**
+ * Puts the cells selected back as they were when the sheet was loaded, as one step to undo. Those of
+ * a row a run has locked stay as they are. Returns how many cells changed.
+ */
+function restoreSelection(): number {
+	const changes = toRaw(props.changes)
+
+	if (!changes || props.readonly) {
+		return 0
+	}
+
+	return changes.restore(selectedCells().filter(cell => !isLockedRow(cell.rowId)))?.operations.length ?? 0
+}
+
+/** Whether the selection holds a cell that can be put back. */
+function canRestore(): boolean {
+	const changes = toRaw(props.changes)
+
+	return (
+		changes !== undefined &&
+		!props.readonly &&
+		selectedCells().some(
+			cell =>
+				changes.isChanged(cell.rowId, cell.field) && !changes.isAdded(cell.rowId) && !isLockedRow(cell.rowId)
+		)
+	)
+}
+
 /** Puts a mark on the cells selected. False when there is nothing selected or no `marks`. */
 function markSelection(change: CellMarkChange): boolean {
 	const marks = toRaw(props.marks)
 	const cells = selectedCells()
 
-	if (!marks || cells.length === 0) {
+	if (!marks || cells.length === 0 || selectionReachesMissing()) {
 		return false
 	}
 
@@ -957,7 +1166,7 @@ function toggleSelection(style: "bold" | "italic"): boolean {
 	const marks = toRaw(props.marks)
 	const cells = selectedCells()
 
-	if (!marks || cells.length === 0) {
+	if (!marks || cells.length === 0 || selectionReachesMissing()) {
 		return false
 	}
 
@@ -1114,6 +1323,18 @@ function totalStyle(col: number): string {
 	const shift = col < pinnedCount.value ? 0 : scrollX.value
 
 	return `left:${gutterWidth.value + (offsets.value[col] ?? 0) - shift}px;width:${widths.value[col] ?? 0}px`
+}
+
+/** A cell showing what it would hold. */
+function previewClass(row: number, col: number): string | undefined {
+	if (!props.preview || props.preview.size === 0) {
+		return undefined
+	}
+
+	const rowId = view.value.rowIdAt(row)
+	const field = fields.value[col]
+
+	return rowId !== undefined && field && props.preview.has(previewKey(rowId, field.key)) ? "is-preview" : undefined
 }
 
 /** A cell the user changed since the sheet was loaded, as the host's `changes` say. */
@@ -1465,6 +1686,7 @@ function beginEdit(mode: EditState["mode"]): boolean {
 	}
 
 	measureDraft = cellProbe.value ? textMeasurer(cellProbe.value) : null
+	browsing.value = false
 
 	const current = store.value.get(rowId, field.key)
 
@@ -1482,7 +1704,8 @@ function beginEdit(mode: EditState["mode"]): boolean {
 	}
 	entryDismissed.value = false
 	entryHighlighted.value = 0
-	reveal()
+	// The cell typed into, not the selection's far end: with a column selected that is the last row.
+	reveal(cell)
 
 	return true
 }
@@ -1544,8 +1767,18 @@ function onInputKeydown(event: KeyboardEvent): void {
 	}
 }
 
-function onInputBlur(): void {
-	commitEdit(false)
+function onInputBlur(event: FocusEvent): void {
+	// Into the list opened on the cell: the edit goes on there.
+	if (!(event.relatedTarget instanceof Node && picker.value?.contains(event.relatedTarget))) {
+		commitEdit(false)
+	}
+}
+
+/** A press on the list leaves the keyboard where it is; one in its box is the box's. */
+function onPickerDown(event: MouseEvent): void {
+	if (!(event.target instanceof HTMLInputElement)) {
+		event.preventDefault()
+	}
 }
 
 /**
@@ -1562,8 +1795,17 @@ function commitEdit(refocus = true): boolean {
 		return true
 	}
 
+	// What is typed over a list opened on the cell looks for a record; it is not the cell's text. A
+	// list left without picking changes nothing.
+	if (panelOpen.value && !picked.value) {
+		cancelEdit(refocus)
+
+		return true
+	}
+
 	const text = draft.value
 	const ticked = picked.value
+	const searched = panelOpen.value
 	const rowId = view.value.rowIdAt(state.row)
 	const field = fields.value[state.col]
 	const outcome =
@@ -1582,8 +1824,9 @@ function commitEdit(refocus = true): boolean {
 	if (outcome) {
 		if (outcome.ok && rowId !== undefined && field !== undefined) {
 			store.value.setCell(rowId, field.key, outcome.value)
+			emit("entered", { rowId, field: field.key, text })
 		}
-	} else if (rowId !== undefined && field?.type === "options" && ticked && text.trim() === "") {
+	} else if (rowId !== undefined && field?.type === "options" && ticked && (searched || text.trim() === "")) {
 		// In the options' own order, whatever order they were ticked in.
 		const values = field.options.filter(option => ticked.has(String(option.value))).map(option => option.value)
 		const value = values.length === 0 ? null : Object.freeze(values)
@@ -1607,11 +1850,14 @@ function asTyped(text: string): string {
 	return text.startsWith("'=") ? text.slice(1) : text
 }
 
-function cancelEdit(): void {
+function cancelEdit(refocus = true): void {
 	editing.value = null
 	draft.value = ""
 	picked.value = null
-	focusInput()
+
+	if (refocus) {
+		focusInput()
+	}
 }
 
 // ---------------------------------------------------------------- suggestions
@@ -1647,16 +1893,25 @@ function marked(text: string): { readonly text: string; readonly hit: boolean }[
 	].filter(part => part.text !== "")
 }
 
-/** How many records the list shows for a lookup; the user types on to narrow it. */
-const SUGGESTION_LIMIT = 8
+/** How many records of a lookup are asked for at a time: the next ones come as the list is scrolled. */
+const SUGGESTION_LIMIT = 20
+/** How near its end the list is scrolled when the next records are asked for, in pixels. */
+const MORE_FROM = 60
+/** However little room there is, the list has this much: its box, and an entry or two. */
+const LEAST_LIST = 150
+/** The options from which a list opened on a cell has a box to search in: Evet and Hayır need none. */
+const SEARCH_FROM = 8
 /** Milliseconds typing has to pause before a lookup is searched. */
 const SEARCH_DELAY = 150
 
 const suggestions = shallowRef<readonly Suggestion[]>([])
 const highlighted = shallowRef(-1)
-/** A line under the entries: searching, found nothing, found more than shown, or could not search. */
-const listNote = shallowRef<"searching" | "none" | "more" | "unavailable" | null>(null)
-const listPlace = shallowRef<{ left: number; top: number; width: number } | null>(null)
+/**
+ * A line under the entries: searching, found nothing, more to come as it is scrolled, more that the
+ * application cannot send ("narrow"), or could not search.
+ */
+const listNote = shallowRef<"searching" | "none" | "more" | "narrow" | "unavailable" | null>(null)
+const listPlace = shallowRef<{ left: number; top: number; width: number; room: number } | null>(null)
 const listId = `${id}-list`
 let searchTimer: ReturnType<typeof setTimeout> | null = null
 let searchController: AbortController | null = null
@@ -1668,6 +1923,24 @@ const listOpen = computed(() => editing.value !== null && (suggestions.value.len
  * The list stays open while they are ticked, and the edit writes them when it ends.
  */
 const picked = shallowRef<ReadonlySet<string> | null>(null)
+/** The list was opened rather than typed for: a lookup then lists its first records before anything is typed. */
+const browsing = shallowRef(false)
+/**
+ * The list opened on a cell, with a box of its own to search in. The cell keeps its value until an
+ * entry is picked; typing straight into the cell lists what fits under it instead.
+ */
+const panelOpen = computed(() => browsing.value && editing.value !== null)
+/** The entry the cell holds now, ticked in a list opened on it. */
+const currentKey = shallowRef<string | null>(null)
+/** Whether the list opened on the cell shows its box: a short list of options is read at a glance. */
+const panelSearch = computed(
+	() =>
+		panelOpen.value &&
+		(listField.value?.type !== "options" ||
+			listField.value.options.length >= SEARCH_FROM ||
+			draft.value !== "" ||
+			picked.value !== null)
+)
 
 /** The field being edited, when it offers a list: a single-choice options field, or a lookup with a search. */
 const listField = computed<FieldSchema | null>(() => {
@@ -1718,10 +1991,46 @@ function preferred(list: readonly Suggestion[], query: string): number {
 
 function showSuggestions(list: readonly Suggestion[], query: string, note: (typeof listNote)["value"]): void {
 	suggestions.value = list
-	// Ticking several: the first entry is always the one Space or Enter ticks.
-	highlighted.value = picked.value && list.length > 0 ? Math.max(0, preferred(list, query)) : preferred(list, query)
+	highlighted.value = highlightIn(list, query)
 	listNote.value = note
-	void nextTick(placeList)
+	void nextTick(() => {
+		placeList()
+		suggestionList.value?.scrollTo?.({ top: 0 })
+		showHighlighted()
+		loadWhenShort()
+	})
+}
+
+/**
+ * The entry a key picks first. Typed straight into a cell, only one that is surely meant. In a list
+ * opened on the cell the highlight is in sight, so it is the first that fits what is typed, and the
+ * one the cell holds before anything is. Ticking several, always one.
+ */
+function highlightIn(list: readonly Suggestion[], query: string): number {
+	const sure = preferred(list, query)
+
+	if (picked.value) {
+		return list.length > 0 ? Math.max(0, sure) : -1
+	}
+
+	if (!panelOpen.value || sure >= 0) {
+		return sure
+	}
+
+	return query.trim() === ""
+		? list.findIndex(item => item.key === currentKey.value)
+		: list.findIndex(item => !item.disabled)
+}
+
+function toSuggestion(item: LookupItem): Suggestion {
+	return {
+		key: String(item.id),
+		label: item.label,
+		description: item.description ?? null,
+		disabled: item.disabled === true,
+		value: Object.freeze({ id: item.id, label: item.label }),
+		record: item
+	}
 }
 
 /** Fills the list for what is typed: options at once, a lookup's records once typing pauses. */
@@ -1753,8 +2062,8 @@ function suggest(): void {
 				value: option.value
 			}))
 
-		if (list.length > 0) {
-			showSuggestions(list, query, null)
+		if (list.length > 0 || panelOpen.value) {
+			showSuggestions(list, query, list.length > 0 ? null : "none")
 		} else {
 			closeList()
 		}
@@ -1762,7 +2071,7 @@ function suggest(): void {
 		return
 	}
 
-	if (field?.type !== "lookup" || query.trim() === "") {
+	if (field?.type !== "lookup" || (query.trim() === "" && !browsing.value)) {
 		closeList()
 
 		return
@@ -1770,7 +2079,8 @@ function suggest(): void {
 
 	listNote.value = "searching"
 	void nextTick(placeList)
-	searchTimer = setTimeout(() => void search(field.key, query), SEARCH_DELAY)
+	// Opened, the list comes at once; typed for, once typing pauses.
+	searchTimer = setTimeout(() => void search(field.key, query), query.trim() === "" ? 0 : SEARCH_DELAY)
 }
 
 async function search(field: string, query: string): Promise<void> {
@@ -1787,14 +2097,14 @@ async function search(field: string, query: string): Promise<void> {
 			return
 		}
 
-		const list = response.items.map(item => ({
-			key: String(item.id),
-			label: item.label,
-			description: item.description ?? null,
-			disabled: item.disabled === true,
-			value: Object.freeze({ id: item.id, label: item.label }),
-			record: item
-		}))
+		const list = response.items.map(toSuggestion)
+
+		// An application that lists nothing until something is typed: there is nothing to say yet.
+		if (list.length === 0 && query.trim() === "") {
+			closeList()
+
+			return
+		}
 
 		showSuggestions(list, query, list.length === 0 ? "none" : response.more ? "more" : null)
 	} catch {
@@ -1810,15 +2120,87 @@ async function search(field: string, query: string): Promise<void> {
 
 watch([editing, draft], () => suggest())
 
-/** Moves the highlight to the next entry that can be picked, wrapping round. */
+/** The next records of a long list, as its end is neared. */
+async function loadMore(): Promise<void> {
+	const field = listField.value
+	const known = suggestions.value
+
+	if (listNote.value !== "more" || searchController || searchTimer !== null || field?.type !== "lookup") {
+		return
+	}
+
+	const controller = new AbortController()
+
+	searchController = controller
+
+	try {
+		const response = await props.lookups?.search(
+			field.key,
+			draft.value,
+			controller.signal,
+			SUGGESTION_LIMIT,
+			known.length
+		)
+
+		if (searchController !== controller || !response) {
+			return
+		}
+
+		const keys = new Set(known.map(item => item.key))
+		const next = response.items.map(toSuggestion).filter(item => !keys.has(item.key))
+
+		suggestions.value = [...known, ...next]
+		// Nothing new though there is more: the application sends the first ones only.
+		listNote.value = !response.more ? null : next.length > 0 ? "more" : "narrow"
+	} catch {
+		if (searchController === controller) {
+			listNote.value = "narrow"
+		}
+	} finally {
+		if (searchController === controller) {
+			searchController = null
+			void nextTick(loadWhenShort)
+		}
+	}
+}
+
+function onListScroll(): void {
+	const list = suggestionList.value
+
+	if (list && list.scrollHeight - list.scrollTop - list.clientHeight < MORE_FROM) {
+		void loadMore()
+	}
+}
+
+/** A list with room left has nothing to scroll by: the next records are asked for at once. */
+function loadWhenShort(): void {
+	const list = suggestionList.value
+
+	if (list && list.clientHeight > 0 && list.scrollHeight <= list.clientHeight) {
+		void loadMore()
+	}
+}
+
+/** Keeps the highlighted entry in sight as the keys move it. */
+function showHighlighted(): void {
+	suggestionList.value?.querySelector(".is-highlighted")?.scrollIntoView({ block: "nearest" })
+}
+/** Moves the highlight to the next entry that can be picked, wrapping round once there are no more to come. */
 function moveHighlight(by: 1 | -1): void {
 	const list = suggestions.value
+
+	if (by === 1 && highlighted.value === list.length - 1 && listNote.value === "more") {
+		void loadMore()
+
+		return
+	}
 
 	for (let step = 1; step <= list.length; step++) {
 		const index = (highlighted.value + by * step + list.length * 2) % list.length
 
 		if (!list[index]?.disabled) {
 			highlighted.value = index
+			void nextTick(showHighlighted)
 
 			return
 		}
@@ -1879,9 +2261,9 @@ function pick(index: number): boolean {
 function placeList(): void {
 	const input = editor.value
 	const frame = root.value
-	const list = frame?.querySelector<HTMLElement>(".tabula-grid-list")
+	const list = picker.value
 
-	if (!input || !frame || !listOpen.value) {
+	if (!input || !frame || !(listOpen.value || panelOpen.value)) {
 		listPlace.value = null
 
 		return
@@ -1894,9 +2276,12 @@ function placeList(): void {
 	const above = height > below && cell.top - box.top > below
 
 	listPlace.value = {
-		left: cell.left - box.left,
+		// A list wider than its cell stays inside the grid.
+		left: Math.max(4, Math.min(cell.left - box.left, box.width - (list?.offsetWidth ?? 0) - 4)),
 		top: above ? cell.top - box.top - height : cell.bottom - box.top,
-		width: cell.width
+		width: cell.width,
+		// What the grid has on that side: a longer list scrolls rather than run past its edge.
+		room: Math.max(LEAST_LIST, Math.floor(above ? cell.top - box.top : below) - 4)
 	}
 }
 
@@ -1913,17 +2298,22 @@ function onListKeydown(event: KeyboardEvent): boolean {
 	}
 
 	if (event.key === "Escape") {
-		closeList()
+		if (panelOpen.value) {
+			cancelEdit()
+		} else {
+			closeList()
+		}
 
 		return true
 	}
 
+	// A list opened on the cell waits for an entry: what is typed there is not a value.
+	if (event.key === "Enter" && panelOpen.value && highlighted.value < 0) {
+		return true
+	}
+
 	if ((event.key === "Enter" || event.key === "Tab") && highlighted.value >= 0 && pick(highlighted.value)) {
-		if (event.key === "Enter") {
-			move(event.shiftKey ? -1 : 1, 0)
-		} else {
-			move(0, event.shiftKey ? -1 : 1)
-		}
+		moveOn(event.key, event.shiftKey, true)
 
 		return true
 	}
@@ -1950,19 +2340,43 @@ function onPickKeydown(event: KeyboardEvent): boolean {
 	return false
 }
 
-/** Alt+Down on an options cell: an edit that starts with every option listed. */
+/**
+ * The arrow on a cell, or Alt+Down: an edit that starts with the list open, every option of an
+ * options cell or a lookup's first records. Left without picking, the cell stays as it was.
+ */
 function openList(): boolean {
 	const cell = selection.active
 	const field = cell ? fields.value[cell.col] : undefined
 
-	if (field?.type !== "options" || !beginEdit("edit")) {
+	if (!field || !picksFromList(field) || !beginEdit("edit")) {
 		return false
 	}
 
+	const rowId = cell ? view.value.rowIdAt(cell.row) : undefined
+	const value = rowId === undefined ? null : store.value.get(rowId, field.key)
+
+	currentKey.value = value === null || Array.isArray(value) ? null : String(isLookupValue(value) ? value.id : value)
+	browsing.value = true
 	draft.value = ""
-	void nextTick(() => editor.value?.focus({ preventScroll: true }))
+	void nextTick(() => {
+		placeList()
+		pickerInput.value?.focus({ preventScroll: true })
+	})
 
 	return true
+}
+
+/** The list's own way to empty the cell, for a hand on the mouse or a phone with no Delete key. */
+function emptyCell(): void {
+	const state = editing.value
+	const rowId = state ? view.value.rowIdAt(state.row) : undefined
+	const field = state ? fields.value[state.col] : undefined
+
+	cancelEdit()
+
+	if (rowId !== undefined && field) {
+		store.value.setCell(rowId, field.key, null)
+	}
 }
 
 // ---------------------------------------------------------------- a formula typed into a cell
@@ -2001,7 +2415,7 @@ const entryField = computed(() => {
 	const state = editing.value
 	const field = state ? fields.value[state.col] : undefined
 
-	return state && takesEntry(field) && isEntryFormula(draft.value) ? field : null
+	return state && !browsing.value && takesEntry(field) && isEntryFormula(draft.value) ? field : null
 })
 
 const entryAid = computed(() =>
@@ -2181,6 +2595,9 @@ function onEntryKeydown(event: KeyboardEvent): boolean {
 	return false
 }
 
+/** The origin of what Ctrl+Enter writes. */
+const ENTRY_ORIGIN = "entry"
+
 /** A cell that Ctrl+Enter gave no value, and why. */
 interface EntryFailure {
 	readonly rowId: string
@@ -2228,6 +2645,49 @@ function entryClass(row: number, col: number): string | undefined {
 		: undefined
 }
 
+/**
+ * Whether the rows `top` to `bottom` go down to the last one here while more are coming: what is done
+ * to them would stop in the middle of the column, with nothing to show it. Says so when they do.
+ */
+function reachesMissing(top: number, bottom: number): boolean {
+	if (!props.arriving || bottom <= top || bottom < rowCount.value - 1) {
+		return false
+	}
+
+	sayArriving()
+
+	return true
+}
+
+function selectionReachesMissing(): boolean {
+	const area = selection.range
+
+	return area !== null && reachesMissing(area.top, area.bottom)
+}
+
+/** Says that not every row is here yet, for a while or until they are. */
+const arrivingNotice = ref(false)
+let arrivingTimer: ReturnType<typeof setTimeout> | null = null
+
+function sayArriving(): void {
+	closeEntryNotice()
+	closeArrivingNotice()
+	arrivingNotice.value = true
+	arrivingTimer = setTimeout(closeArrivingNotice, 6000)
+}
+
+function closeArrivingNotice(): void {
+	if (arrivingTimer !== null) {
+		clearTimeout(arrivingTimer)
+		arrivingTimer = null
+	}
+
+	arrivingNotice.value = false
+}
+
+watch(() => props.arriving === null, closeArrivingNotice)
+onBeforeUnmount(closeArrivingNotice)
+
 function closeEntryNotice(): void {
 	if (entryNoticeTimer !== null) {
 		clearTimeout(entryNoticeTimer)
@@ -2235,6 +2695,17 @@ function closeEntryNotice(): void {
 	}
 
 	entryNotice.value = null
+}
+
+/** Something changed since: what was written is past, the cells that could not be worked out are not. */
+function passEntryNotice(): void {
+	const failed = entryNotice.value?.failed ?? []
+
+	if (failed.length === 0) {
+		closeEntryNotice()
+	} else {
+		entryNotice.value = { written: 0, failed }
+	}
 }
 
 function undoEntry(): void {
@@ -2260,7 +2731,7 @@ function showEntryFailure(): void {
 function enterSelected(text: string): number {
 	const area = selection.range
 
-	if (!area || props.readonly) {
+	if (!area || props.readonly || reachesMissing(area.top, area.bottom)) {
 		return 0
 	}
 
@@ -2298,7 +2769,7 @@ function enterSelected(text: string): number {
 	}
 
 	if (writes.length > 0) {
-		store.value.setCells(writes, { origin: "entry" })
+		store.value.setCells(writes, { origin: ENTRY_ORIGIN })
 	}
 
 	closeEntryNotice()
@@ -2320,6 +2791,11 @@ function enterEdit(): void {
 	if (!state || !area || picked.value || (area.top === area.bottom && area.left === area.right)) {
 		commitEdit()
 
+		return
+	}
+
+	// What was typed stays in the editor, for when every row is here.
+	if (reachesMissing(area.top, area.bottom)) {
 		return
 	}
 
@@ -2345,7 +2821,7 @@ function onEditorKeydown(event: KeyboardEvent): void {
 		return
 	}
 
-	if (listOpen.value && onListKeydown(event)) {
+	if ((listOpen.value || panelOpen.value) && onListKeydown(event)) {
 		event.preventDefault()
 
 		return
@@ -2353,13 +2829,11 @@ function onEditorKeydown(event: KeyboardEvent): void {
 
 	if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
 		enterEdit()
-	} else if (event.key === "Enter") {
+	} else if (event.key === "Enter" || event.key === "Tab") {
+		const { revision } = store.value
+
 		if (commitEdit()) {
-			move(event.shiftKey ? -1 : 1, 0)
-		}
-	} else if (event.key === "Tab") {
-		if (commitEdit()) {
-			move(0, event.shiftKey ? -1 : 1)
+			moveOn(event.key, event.shiftKey, store.value.revision !== revision)
 		}
 	} else if (event.key === "Escape") {
 		cancelEdit()
@@ -2380,6 +2854,51 @@ function onEditorKeydown(event: KeyboardEvent): void {
 function move(rows: number, cols: number, extend = false): void {
 	selection.move(rows, cols, { extend })
 	reveal()
+}
+
+/**
+ * Where Enter and Tab go: Enter to the cell below, Tab to the next one, and from the last column to
+ * the first cell of the row below; with Shift the other way. From a last row with something in it
+ * they go on into a new one, where the sheet adds rows; after something `written` just now, the row
+ * is undone with it. False when there is nowhere to go.
+ */
+function moveOn(key: "Enter" | "Tab", back: boolean, written = false): boolean {
+	const { row, col } = selection.active ?? { row: 0, col: 0 }
+	const last = fields.value.length - 1
+	const along = key === "Tab" && (back ? col > 0 : col < last)
+
+	if (along) {
+		move(0, back ? -1 : 1)
+
+		return true
+	}
+
+	if (back ? row <= 0 : row >= rowCount.value - 1 && !growBelow(written)) {
+		return false
+	}
+
+	if (key === "Enter") {
+		move(back ? -1 : 1, 0)
+	} else {
+		selection.moveTo(row + (back ? -1 : 1), back ? last : 0)
+		reveal()
+	}
+
+	return true
+}
+
+/** Adds a row under a last one that has something in it. A blank one is there to be typed into. */
+function growBelow(written: boolean): boolean {
+	const rowId = view.value.rowIdAt(rowCount.value - 1)
+
+	return (
+		newRowHeight.value > 0 &&
+		// Sorted or filtered, the row would not be the one below.
+		!filtered.value &&
+		rowId !== undefined &&
+		!isBlankRow(schema.value, key => store.value.get(rowId, key)) &&
+		appendBlank(1, written ? GROW_ORIGIN : "insert").length > 0
+	)
 }
 
 function onKeydown(event: KeyboardEvent): void {
@@ -2414,20 +2933,15 @@ function onKeydown(event: KeyboardEvent): void {
 		}
 	} else {
 		switch (event.key) {
-			case "Tab": {
-				// At the last column Tab leaves the grid, and Shift+Tab at the first: a keyboard user
-				// must always have a way out.
-				const col = selection.active?.col ?? 0
-
-				if (extend ? col <= 0 : col >= fields.value.length - 1) {
+			case "Tab":
+				// At the sheet's last cell Tab leaves the grid, and Shift+Tab at its first: a keyboard
+				// user must always have a way out.
+				if (!moveOn("Tab", extend)) {
 					return
 				}
-
-				selection.move(0, extend ? -1 : 1)
 				break
-			}
 			case "Enter":
-				selection.move(extend ? -1 : 1, 0)
+				moveOn("Enter", extend)
 				break
 			case "Home":
 				selection.moveTo(mod ? 0 : from.row, 0, { extend })
@@ -2446,8 +2960,11 @@ function onKeydown(event: KeyboardEvent): void {
 				break
 			case "Delete":
 			case "Backspace":
+				// The sheet stays where it is: a column's far end is nothing to go to.
+				event.preventDefault()
 				clearRange("clear")
-				break
+
+				return
 			default:
 				if (!handleShortcut(event, mod)) {
 					return
@@ -2669,8 +3186,11 @@ function onCopy(event: ClipboardEvent): void {
 		return
 	}
 
-	event.clipboardData.setData("text/plain", rangeText(area))
 	event.preventDefault()
+
+	if (!reachesMissing(area.top, area.bottom)) {
+		event.clipboardData.setData("text/plain", rangeText(area))
+	}
 }
 
 function onCut(event: ClipboardEvent): void {
@@ -2718,12 +3238,16 @@ function pasteText(copied: string): void {
 	const rows = store.value
 	const cols = fields.value
 
+	if (reachesMissing(area.top, area.top + height - 1)) {
+		return
+	}
+
 	rows.transact(
 		() => {
 			// Rows a paste adds go at the end of the sheet, so they show after every row shown now,
 			// filtered or not; the view takes them in once the paste is done.
 			const shown = view.value.size
-			const missing = area.top + height - shown
+			const missing = noNewRows.value ? 0 : area.top + height - shown
 			// New rows hold the schema's defaults wherever the paste leaves them empty.
 			const added = missing > 0 ? rows.appendRows(withDefaults(schema.value, missing)) : []
 			const rowAt = (position: number): string | undefined =>
@@ -2747,13 +3271,14 @@ function pasteText(copied: string): void {
 
 	selection.moveTo(area.top, area.left)
 	selection.moveTo(area.top + height - 1, Math.min(area.left + width, cols.length) - 1, { extend: true })
-	reveal()
+	// From its first cell: a wide block would otherwise take the sheet to its far end.
+	reveal({ row: area.top, col: area.left })
 }
 
 function clearRange(origin: string): void {
 	const area = selection.range
 
-	if (!area || props.readonly) {
+	if (!area || props.readonly || reachesMissing(area.top, area.bottom)) {
 		return
 	}
 
@@ -2809,11 +3334,7 @@ const fillDrag = shallowRef<{ readonly source: CellRange; readonly target: FillT
  * same plain kind; otherwise through its text, as copying and pasting would carry it.
  */
 function carry(from: FieldSchema, to: FieldSchema, value: CellValue): CellValue {
-	if (value === null || from.key === to.key || (from.type === to.type && PLAIN_TYPES.has(to.type))) {
-		return value
-	}
-
-	return valueOf(to, formatCell(from, value, props.valueSettings))
+	return carryValue(from, to, value, props.valueSettings)
 }
 
 function grown(area: CellRange, target: FillTarget): CellRange {
@@ -2845,10 +3366,13 @@ function fillTarget(source: CellRange, over: CellPosition): FillTarget | null {
  * across. A block, down and across at once, fills down first and then across from every row it
  * reaches, so each cell is filled from the column beside it. As a paste, it writes only into the
  * rows shown, and passes over a column that cannot be edited and a locked row. One step to undo.
+ * False when it filled nothing.
  */
-function fillRange(source: CellRange, target: FillTarget, mode: FillMode): void {
-	if (props.readonly || (target.rows === 0 && target.cols === 0)) {
-		return
+function fillRange(source: CellRange, target: FillTarget, mode: FillMode): boolean {
+	const reached = grown(source, target)
+
+	if (props.readonly || (target.rows === 0 && target.cols === 0) || reachesMissing(reached.top, reached.bottom)) {
+		return false
 	}
 
 	store.value.transact(
@@ -2863,6 +3387,8 @@ function fillRange(source: CellRange, target: FillTarget, mode: FillMode): void 
 		},
 		{ origin: "fill" }
 	)
+
+	return true
 }
 
 /** Each column of `source` filled from its own cells, `rows` past it: down, or up when below zero. */
@@ -2971,11 +3497,15 @@ function onFillDown(event: MouseEvent): void {
 
 			fillDrag.value = null
 
-			if (release && target) {
+			if (
+				release &&
+				target &&
 				fillRange(source, target, release.ctrlKey || release.altKey ? "alternate" : "auto")
+			) {
 				selectArea(grown(source, target))
 			}
-		}
+		},
+		{ from: event, x: true, y: true }
 	)
 }
 
@@ -3006,8 +3536,9 @@ function onFillDouble(): void {
 
 	const target: FillTarget = { rows: last - source.bottom, cols: 0 }
 
-	fillRange(source, target, "auto")
-	selectArea(grown(source, target))
+	if (fillRange(source, target, "auto")) {
+		selectArea(grown(source, target))
+	}
 }
 
 /**
@@ -3042,30 +3573,150 @@ function fillFromEdge(direction: "down" | "right"): void {
 
 let stopDrag: (() => void) | null = null
 
+/** Where the pointer is, in the window. */
+interface DragPoint {
+	readonly clientX: number
+	readonly clientY: number
+}
+
+/** A drag that scrolls the sheet as it nears its edge: from where it started, and which ways. */
+interface DragScroll {
+	readonly from: DragPoint
+	readonly x?: boolean
+	readonly y?: boolean
+}
+
+/** Pixels inside the sheet's edge from which a drag scrolls it, for a sheet that ends with the window. */
+const EDGE_ZONE = 24
+/** Pixels the pointer goes towards an edge before it counts: a press near one is not a drag past it. */
+const EDGE_SLACK = 6
+/** Pixels a second: at the zone's inner side, and how much faster with each pixel further out. */
+const EDGE_SLOWEST = 120
+const EDGE_GAIN = 12
+const EDGE_FASTEST = 3000
+
 /**
  * Follows the mouse until the button is let go, wherever it goes. `onEnd` is given the release, or
  * null when the drag was cut short: by another starting, or by the grid going away.
+ *
+ * With `scroll`, the sheet scrolls while the pointer is at its edge or past it, down, up, sideways
+ * or both at once, the faster the further out, and `onMove` goes on being told what is under the
+ * pointer, or at the edge nearest to it. The wheel does the same while the button is held.
  */
-function drag(onMove: (event: MouseEvent) => void, onEnd?: (release: MouseEvent | null) => void): void {
+function drag(
+	onMove: (at: DragPoint) => void,
+	onEnd?: (release: MouseEvent | null) => void,
+	scroll?: DragScroll
+): void {
 	stopDrag?.()
 
+	const element = scroller.value
+	let at: DragPoint | null = null
+	let frame = 0
+	let last = 0
+
+	const follow = (): void => {
+		if (at) {
+			onMove(scroll ? insideSheet(at, scroll) : at)
+		}
+	}
+	const roll = (now: number): void => {
+		const speed = at && scroll ? edgeSpeed(at, scroll) : { x: 0, y: 0 }
+
+		if (!element || (speed.x === 0 && speed.y === 0)) {
+			frame = 0
+
+			return
+		}
+
+		// The time since the last frame, so the speed is the same on every screen.
+		const seconds = Math.min(50, last === 0 ? 16 : now - last) / 1000
+
+		last = now
+		element.scrollBy({ left: speed.x * seconds, top: speed.y * seconds, behavior: "instant" })
+		frame = requestAnimationFrame(roll)
+	}
+	const move = (event: MouseEvent): void => {
+		at = { clientX: event.clientX, clientY: event.clientY }
+		follow()
+
+		if (scroll && frame === 0) {
+			last = 0
+			frame = requestAnimationFrame(roll)
+		}
+	}
+	// The wheel turned before the pointer moves: what it brings under the pointer counts too.
+	const turn = (): void => {
+		at ??= scroll ? { clientX: scroll.from.clientX, clientY: scroll.from.clientY } : null
+	}
 	const end = (event?: MouseEvent): void => {
-		window.removeEventListener("mousemove", onMove)
+		cancelAnimationFrame(frame)
+		window.removeEventListener("mousemove", move)
 		window.removeEventListener("mouseup", end)
+		element?.removeEventListener("scroll", follow)
+		element?.removeEventListener("wheel", turn)
 		stopDrag = null
 		onEnd?.(event instanceof MouseEvent ? event : null)
 	}
 
-	window.addEventListener("mousemove", onMove)
+	window.addEventListener("mousemove", move)
 	window.addEventListener("mouseup", end)
+
+	if (scroll) {
+		element?.addEventListener("scroll", follow, { passive: true })
+		element?.addEventListener("wheel", turn, { passive: true })
+	}
+
 	stopDrag = end
+}
+
+/** The part of the window where the sheet's cells scroll: under the header, past the pinned columns. */
+function scrollArea(): { left: number; right: number; top: number; bottom: number } {
+	const rect = scroller.value?.getBoundingClientRect()
+	const { width, height } = bodySize()
+	const left = (rect?.left ?? 0) + gutterWidth.value
+	const top = (rect?.top ?? 0) + headerHeight.value
+
+	return { left: left + pinnedWidth.value, right: left + width, top, bottom: top + height }
+}
+
+/** The point itself, or the nearest one over the cells: past the edge, the last row or column in sight. */
+function insideSheet(at: DragPoint, scroll: DragScroll): DragPoint {
+	const area = scrollArea()
+
+	return {
+		clientX: scroll.x ? clamp(at.clientX, area.left - pinnedWidth.value, area.right - 1) : at.clientX,
+		clientY: scroll.y ? clamp(at.clientY, area.top, area.bottom - 1) : at.clientY
+	}
+}
+
+/** How fast the sheet scrolls for a pointer there, each way; 0 away from the edges. */
+function edgeSpeed(at: DragPoint, { from, x, y }: DragScroll): { x: number; y: number } {
+	const area = scrollArea()
+	const past = (point: number, start: number, low: number, high: number): number => {
+		const out =
+			point > high - EDGE_ZONE && point > start + EDGE_SLACK
+				? point - (high - EDGE_ZONE)
+				: point < low + EDGE_ZONE && point < start - EDGE_SLACK
+					? point - (low + EDGE_ZONE)
+					: 0
+
+		return out === 0 ? 0 : Math.sign(out) * Math.min(EDGE_FASTEST, EDGE_SLOWEST + Math.abs(out) * EDGE_GAIN)
+	}
+	const across = x ? past(at.clientX, from.clientX, area.left, area.right) : 0
+
+	return {
+		// Among the pinned columns there is nothing to the left to bring into sight.
+		x: across < 0 && from.clientX < area.left ? 0 : across,
+		y: y ? past(at.clientY, from.clientY, area.top, area.bottom) : 0
+	}
 }
 
 function clamp(value: number, min: number, max: number): number {
 	return Math.min(max, Math.max(min, value))
 }
 
-function cellAt(event: MouseEvent): CellPosition | null {
+function cellAt(event: DragPoint): CellPosition | null {
 	const element = body.value
 
 	if (!element || rowCount.value === 0 || fields.value.length === 0) {
@@ -3117,13 +3768,40 @@ function onBodyDown(event: MouseEvent): void {
 	}
 
 	selection.moveTo(cell.row, cell.col, { extend: event.shiftKey })
-	drag(move => {
-		const over = cellAt(move)
 
-		if (over) {
-			selection.moveTo(over.row, over.col, { extend: true })
-		}
-	})
+	if (!event.shiftKey && onPickArrow(event) && openList()) {
+		return
+	}
+
+	drag(
+		move => {
+			const over = cellAt(move)
+
+			if (over) {
+				selection.moveTo(over.row, over.col, { extend: true })
+			}
+		},
+		undefined,
+		{ from: event, x: true, y: true }
+	)
+}
+
+/** Whether the pointer is on the arrow of a cell picked from a list. */
+function onPickArrow(event: MouseEvent): boolean {
+	const box = event.target instanceof Element ? event.target.closest(".tabula-grid-cell.is-pick") : null
+
+	return (
+		box !== null &&
+		!box.closest(".tabula-grid-row.is-locked") &&
+		box.getBoundingClientRect().right - event.clientX <= PICK_ROOM
+	)
+}
+
+/** The arrow is pressed, so the pointer is a hand over it. */
+const overArrow = ref(false)
+
+function onBodyMove(event: MouseEvent): void {
+	overArrow.value = onPickArrow(event)
 }
 
 /** The column under a point on screen: a pinned one where they are drawn, otherwise one that scrolls. */
@@ -3155,7 +3833,7 @@ function onHeaderDown(event: MouseEvent, col: number): void {
 	const from = event.shiftKey && selection.active ? selection.active.col : col
 
 	selection.selectColumns(from, col)
-	drag(move => selection.selectColumns(from, columnAtClient(move.clientX)))
+	drag(move => selection.selectColumns(from, columnAtClient(move.clientX)), undefined, { from: event, x: true })
 }
 
 function onGutterDown(event: MouseEvent, row: number): void {
@@ -3168,7 +3846,7 @@ function onGutterDown(event: MouseEvent, row: number): void {
 	const from = event.shiftKey && selection.active ? selection.active.row : row
 
 	selection.selectRows(from, row)
-	drag(move => selection.selectRows(from, rowAtClient(move.clientY)))
+	drag(move => selection.selectRows(from, rowAtClient(move.clientY)), undefined, { from: event, y: true })
 }
 
 function onCornerDown(event: MouseEvent): void {
@@ -3209,7 +3887,7 @@ function onResizeStart(event: MouseEvent, col: number): void {
 
 function syncSize(): void {
 	rowCount.value = view.value.size
-	selection.resize(rowCount.value, fields.value.length)
+	selection.resize(rowCount.value, fields.value.length, { follow: props.arriving !== null })
 	updateWindow()
 }
 
@@ -3237,6 +3915,16 @@ watch(
 
 				if (view.value.size !== rowCount.value) {
 					syncSize()
+				}
+
+				// Its "Geri al" would take back something else by now.
+				if (
+					entryNotice.value &&
+					change.origin !== ENTRY_ORIGIN &&
+					change.origin !== LOOKUP_ORIGIN &&
+					change.origin !== LOAD_ORIGIN
+				) {
+					passEntryNotice()
 				}
 
 				if (change.origin === UNDO_ORIGIN || change.origin === REDO_ORIGIN) {
@@ -3444,7 +4132,7 @@ function showColumnMenu(col: number, x: number, y: number): void {
 
 	window.addEventListener("mousedown", close, true)
 	stopMenu = () => window.removeEventListener("mousedown", close, true)
-	void nextTick(() => frame.querySelector<HTMLElement>(".tabula-grid-menu button")?.focus())
+	void nextTick(() => frame.querySelector<HTMLElement>(".tabula-grid-menu button:not(:disabled)")?.focus())
 }
 
 function closeColumnMenu(refocus = false): void {
@@ -3770,6 +4458,10 @@ function onFilterKeydown(event: KeyboardEvent): void {
 	}
 }
 
+watch(
+	() => props.sources,
+	() => void nextTick(measureHeaders)
+)
 watch(offsets, () => updateWindow())
 watch(
 	() => rowH.value,
@@ -4037,6 +4729,95 @@ function showEntry(text: string | null): void {
 	barEntry.value = text
 }
 
+/** The cell given, or the active one: its row and field, when it holds a value its column may take. */
+function filledCell(cell?: MarkedCell): { readonly rowId: string; readonly field: FieldSchema } | null {
+	const at = selection.active
+	const rowId = cell ? cell.rowId : at ? view.value.rowIdAt(at.row) : undefined
+	const field = cell
+		? schema.value.fields.find(each => each.key === cell.field)
+		: at
+			? fields.value[at.col]
+			: undefined
+
+	return props.readonly ||
+		rowId === undefined ||
+		!store.value.has(rowId) ||
+		!isEditable(field) ||
+		field.formula ||
+		store.value.get(rowId, field.key) === null
+		? null
+		: { rowId, field }
+}
+
+/**
+ * How many empty cells of a cell's column its value would fill, over the rows shown that hold
+ * anything. The active cell's, or the one given. Null when the column cannot be written or the cell
+ * is empty itself.
+ */
+function columnBlanks(
+	cell?: MarkedCell
+): { readonly field: string; readonly label: string; readonly count: number } | null {
+	// Those of the rows still coming are not known.
+	const from = props.arriving ? null : filledCell(cell)
+
+	return from && { field: from.field.key, label: from.field.label, count: blankRows(from.field.key).length }
+}
+
+/** The rows shown that hold something, can be written, and have nothing in the field. */
+function blankRows(key: string): string[] {
+	const found: string[] = []
+
+	for (let row = 0; row < view.value.size; row++) {
+		const rowId = view.value.rowIdAt(row)
+
+		if (
+			rowId !== undefined &&
+			store.value.get(rowId, key) === null &&
+			!isLockedRow(rowId) &&
+			!isBlankRow(schema.value, each => store.value.get(rowId, each))
+		) {
+			found.push(rowId)
+		}
+	}
+
+	return found
+}
+
+/**
+ * Writes a cell's value into its column's empty cells, over the rows shown, as one step to undo: a
+ * code picked once for every row that lacks it. A record brings what it fills with it. The active
+ * cell's value, or the one given. Returns how many cells were filled.
+ */
+function fillBlanks(cell?: MarkedCell): number {
+	if (props.arriving) {
+		sayArriving()
+
+		return 0
+	}
+
+	const from = filledCell(cell)
+	const rowIds = from ? blankRows(from.field.key) : []
+
+	if (!from || rowIds.length === 0) {
+		return 0
+	}
+
+	commitEdit(false)
+
+	const value = store.value.get(from.rowId, from.field.key)
+	const also = (from.field.type === "lookup" ? from.field.fills : []).map(key => ({
+		field: key,
+		value: store.value.get(from.rowId, key)
+	}))
+
+	store.value.setCells(
+		rowIds.flatMap(rowId => [{ rowId, field: from.field.key, value }, ...also.map(other => ({ rowId, ...other }))]),
+		{ origin: "fill" }
+	)
+
+	return rowIds.length
+}
+
 /**
  * Changes every number selected by `adjustment`, as one step to undo: a percentage, an amount, or
  * rounding to a step. Cells that cannot be edited, rows a run locked and cells holding no number are
@@ -4047,7 +4828,7 @@ function showEntry(text: string | null): void {
 function adjustSelection(adjustment: Adjustment): number {
 	const area = selection.range
 
-	if (!area || props.readonly) {
+	if (!area || props.readonly || reachesMissing(area.top, area.bottom)) {
 		return 0
 	}
 
@@ -4094,7 +4875,7 @@ function adjustSelection(adjustment: Adjustment): number {
 function removeRows(): number {
 	const area = selection.range
 
-	if (!area || props.readonly) {
+	if (!area || props.readonly || reachesMissing(area.top, area.bottom)) {
 		return 0
 	}
 
@@ -4120,6 +4901,71 @@ function removeRows(): number {
 	return going.length
 }
 
+/** Adds rows at the end, with the schema's defaults, as one step to undo. Returns their ids. */
+function appendBlank(count: number, origin = "insert"): string[] {
+	const rowsOf = store.value
+	let added: string[] = []
+
+	rowsOf.transact(
+		() => {
+			added = rowsOf.appendRows(withDefaults(schema.value, count))
+		},
+		{ origin }
+	)
+
+	return added
+}
+
+/** How many rows the strip under the last one adds, as typed. */
+const addCount = ref("50")
+/** At most this many at a time: a slip of the keys does not make a sheet nobody can use. */
+const MOST_ADDED = 5000
+
+/**
+ * Adds rows at the end and goes to the first of them, so typing goes on there; some of the others are
+ * brought into sight under it. Returns how many were added.
+ */
+function addRows(count: number): number {
+	const many = Math.min(MOST_ADDED, Math.floor(count))
+
+	if (!(many >= 1) || props.readonly || noNewRows.value) {
+		return 0
+	}
+
+	commitEdit(false)
+
+	const added = appendBlank(many)
+	const first = view.value.indexOf(added[0] ?? "")
+
+	if (first >= 0) {
+		const shown = Math.floor(bodySize().height / rowH.value / 2)
+
+		selection.moveTo(
+			first,
+			Math.max(
+				0,
+				fields.value.findIndex(field => isEditable(field))
+			)
+		)
+		void nextTick(() => {
+			reveal({ row: Math.min(rowCount.value - 1, first + shown), col: selection.active?.col ?? 0 })
+			reveal()
+		})
+	}
+
+	focusInput()
+
+	return added.length
+}
+
+function onAddRows(): void {
+	const count = Number(addCount.value.replace(/\D/g, ""))
+
+	// What was typed is put right where it is seen: "0" or nothing adds one, a slip the most there can be.
+	addCount.value = String(clamp(count, 1, MOST_ADDED))
+	addRows(Number(addCount.value))
+}
+
 /**
  * The row after the last was pressed: a row is added at the end, with the schema's defaults, as one
  * step to undo, and the cell pressed in it is selected, or its first that can be typed into. Typing
@@ -4134,17 +4980,7 @@ function onNewRowDown(event: MouseEvent): void {
 
 	const pressed = columnAtClient(event.clientX)
 	const col = isEditable(fields.value[pressed]) ? pressed : fields.value.findIndex(field => isEditable(field))
-	const rowsOf = store.value
-	let added: string[] = []
-
-	rowsOf.transact(
-		() => {
-			added = rowsOf.appendRows(withDefaults(schema.value, 1))
-		},
-		{ origin: "insert" }
-	)
-
-	const row = view.value.indexOf(added[0] ?? "")
+	const row = view.value.indexOf(appendBlank(1)[0] ?? "")
 
 	if (row >= 0) {
 		selection.moveTo(row, Math.max(0, col))
@@ -4159,7 +4995,7 @@ function onNewRowDown(event: MouseEvent): void {
 function insertRows(where: "above" | "below"): string[] {
 	const area = selection.range
 
-	if (!area || props.readonly) {
+	if (!area || props.readonly || noNewRows.value) {
 		return []
 	}
 
@@ -4195,6 +5031,8 @@ const contextMenu = shallowRef<{
 	readonly kind: "cell" | "row"
 	readonly left: number
 	readonly top: number
+	/** Where those count from: not the window, inside a dialog that holds fixed elements itself. */
+	readonly origin: { readonly left: number; readonly top: number }
 	readonly issues: readonly string[]
 } | null>(null)
 /** The host's item whose children are open beside it. */
@@ -4234,14 +5072,18 @@ function rowEntries(): MenuEntry[] {
 		count > 1 ? (words[many] ?? "").replace("{n}", count.toLocaleString(numberLocale())) : (words[one] ?? "")
 
 	return [
-		{
-			key: "tabula:insertAbove",
-			label: counted("insertAbove", "insertAboveCount"),
-			shortcut: keys("+"),
-			disabled: fixed
-		},
-		{ key: "tabula:insertBelow", label: counted("insertBelow", "insertBelowCount"), disabled: fixed },
-		{ key: "tabula:rowsLine", label: "", kind: "line" },
+		...(noNewRows.value
+			? []
+			: ([
+					{
+						key: "tabula:insertAbove",
+						label: counted("insertAbove", "insertAboveCount"),
+						shortcut: keys("+"),
+						disabled: fixed
+					},
+					{ key: "tabula:insertBelow", label: counted("insertBelow", "insertBelowCount"), disabled: fixed },
+					{ key: "tabula:rowsLine", label: "", kind: "line" }
+				] satisfies MenuEntry[])),
 		{
 			key: "tabula:removeRows",
 			label: counted("removeRows", "removeRowsCount"),
@@ -4297,8 +5139,13 @@ const contextEntries = computed<readonly (MenuEntry | null)[]>(() => {
 		}
 	]
 
+	const restore: readonly MenuEntry[] = toRaw(props.changes)
+		? [{ key: "tabula:restore", label: words.restore ?? "", disabled: !canRestore() }]
+		: []
+
 	if (menu.kind === "row") {
 		entries.push(
+			...restore,
 			null,
 			...rowEntries().map(entry => (entry.kind === "line" ? null : entry)),
 			...(props.menuItems.length > 0 ? [null, ...props.menuItems] : [])
@@ -4309,9 +5156,11 @@ const contextEntries = computed<readonly (MenuEntry | null)[]>(() => {
 
 	const count = selectedRowCount()
 	const col = selection.active?.col ?? -1
+	const blanks = fixed ? null : columnBlanks()
 
 	entries.push(
 		{ key: "tabula:clear", label: words.clearCells ?? "", shortcut: "Delete", disabled: fixed },
+		...restore,
 		null,
 		{
 			key: "tabula:fill",
@@ -4319,7 +5168,18 @@ const contextEntries = computed<readonly (MenuEntry | null)[]>(() => {
 			disabled: fixed,
 			children: [
 				{ key: "tabula:fillDown", label: words.fillDown ?? "", shortcut: keys("D") },
-				{ key: "tabula:fillRight", label: words.fillRight ?? "", shortcut: keys("R") }
+				{ key: "tabula:fillRight", label: words.fillRight ?? "", shortcut: keys("R") },
+				...(blanks && blanks.count > 0
+					? [
+							{
+								key: "tabula:fillBlanks",
+								label: (words.fillBlanks ?? "").replace(
+									"{n}",
+									blanks.count.toLocaleString(props.locale)
+								)
+							}
+						]
+					: [])
 			]
 		},
 		{
@@ -4332,6 +5192,7 @@ const contextEntries = computed<readonly (MenuEntry | null)[]>(() => {
 		{
 			key: "tabula:filterSort",
 			label: words.filterAndSort ?? "",
+			disabled: props.arriving !== null,
 			children: [
 				{ key: "tabula:filterValue", label: filterValueLabel() },
 				{
@@ -4461,6 +5322,7 @@ function openContextMenu(at: { readonly kind: "cell" | "row"; readonly x: number
 		kind: point.kind,
 		left: point.x,
 		top: point.y,
+		origin: fixedOrigin(frame),
 		issues: issues.map(issue => issueText(issue, props.locale, props.valueSettings))
 	}
 
@@ -4546,7 +5408,7 @@ function chooseMenu(entry: MenuEntry, event?: MouseEvent): void {
 	switch (entry.key) {
 		case "tabula:copy":
 		case "tabula:cut":
-			if (area) {
+			if (area && !reachesMissing(area.top, area.bottom)) {
 				void navigator.clipboard?.writeText(rangeText(area)).catch(() => undefined)
 
 				if (entry.key === "tabula:cut") {
@@ -4558,11 +5420,17 @@ function chooseMenu(entry: MenuEntry, event?: MouseEvent): void {
 		case "tabula:clear":
 			clearRange("clear")
 			break
+		case "tabula:restore":
+			restoreSelection()
+			break
 		case "tabula:fillDown":
 			fillFromEdge("down")
 			break
 		case "tabula:fillRight":
 			fillFromEdge("right")
+			break
+		case "tabula:fillBlanks":
+			fillBlanks()
 			break
 		case "tabula:insertAbove":
 			insertRows("above")
@@ -4746,8 +5614,20 @@ defineExpose({
 	/** A formula bar's formula while it is typed, to colour the columns it reads; null ends it. */
 	showEntry,
 	adjustSelection,
+	/** How many empty cells of the active cell's column its value would fill, or null. */
+	columnBlanks,
+	/** Writes the active cell's value into its column's empty cells. Returns how many. */
+	fillBlanks,
+	/** Puts the cells selected back as they were when the sheet was loaded. Returns how many. */
+	restoreSelection,
+	/** What a formula typed with "=" gives for a row's cell: the value to write, or why there is none. */
+	workOut: entryOutcomeFor,
+	/** The columns as they stand, with their letters: what a formula's addresses name. */
+	columnsShown: entryColumns,
 	removeRows,
 	insertRows,
+	/** Adds empty rows at the end and goes to the first of them. Returns how many. */
+	addRows,
 	addressOf,
 	position,
 	restorePosition,
@@ -4815,12 +5695,17 @@ defineExpose({
 		@paste="onPaste"
 		@contextmenu="onContextMenu"
 	>
-		<div ref="scroller" class="tabula-grid-scroller tabula-scroll" @scroll.passive="updateWindow">
+		<div
+			ref="scroller"
+			class="tabula-grid-scroller tabula-scroll"
+			:style="{ marginRight: `${lanes.right}px`, marginBottom: `${lanes.bottom}px` }"
+			@scroll.passive="updateWindow"
+		>
 			<div
 				class="tabula-grid-sheet"
 				:style="{
-					width: `${gutterWidth + totalWidth + SCROLL_ROOM}px`,
-					height: `${headerHeight + totalHeight + newRowHeight + SCROLL_ROOM}px`
+					width: `${gutterWidth + totalWidth}px`,
+					height: `${headerHeight + totalHeight + newRowHeight}px`
 				}"
 			>
 				<div
@@ -4880,6 +5765,15 @@ defineExpose({
 							>
 								<rect x="4" y="4" width="16" height="16" rx="2" />
 								<path d="M4 10h16M10 10v10" />
+							</svg>
+							<svg
+								v-if="sourceOf(c)"
+								class="tabula-grid-th-link tabula-grid-th-source"
+								viewBox="0 0 24 24"
+								aria-hidden="true"
+							>
+								<ellipse cx="12" cy="6" rx="7" ry="3" />
+								<path d="M5 6v12c0 1.7 3.1 3 7 3s7-1.3 7-3V6M5 12c0 1.7 3.1 3 7 3s7-1.3 7-3" />
 							</svg>
 							<span v-if="sortOf(c)" class="tabula-grid-sort" aria-hidden="true">
 								{{ sortOf(c) === "asc" ? "↑" : "↓" }}
@@ -4957,6 +5851,15 @@ defineExpose({
 							<rect x="4" y="4" width="16" height="16" rx="2" />
 							<path d="M4 10h16M10 10v10" />
 						</svg>
+						<svg
+							v-if="sourceOf(c)"
+							class="tabula-grid-th-link tabula-grid-th-source"
+							viewBox="0 0 24 24"
+							aria-hidden="true"
+						>
+							<ellipse cx="12" cy="6" rx="7" ry="3" />
+							<path d="M5 6v12c0 1.7 3.1 3 7 3s7-1.3 7-3V6M5 12c0 1.7 3.1 3 7 3s7-1.3 7-3" />
+						</svg>
 						<span v-if="sortOf(c)" class="tabula-grid-sort" aria-hidden="true">
 							{{ sortOf(c) === "asc" ? "↑" : "↓" }}
 						</span>
@@ -5023,7 +5926,9 @@ defineExpose({
 						width: `${totalWidth}px`,
 						height: `${totalHeight + newRowHeight}px`
 					}"
+					:class="{ 'is-over-pick': overArrow }"
 					@mousedown="onBodyDown"
+					@mousemove.passive="onBodyMove"
 					@dblclick="startEdit()"
 				>
 					<!-- The pinned columns, held in place as the rest scroll under them. -->
@@ -5060,7 +5965,8 @@ defineExpose({
 									lookClass(r, c),
 									foundClass(r, c),
 									filledClass(r, c),
-									entryClass(r, c)
+									entryClass(r, c),
+									previewClass(r, c)
 								]"
 								:style="cellStyles[c]"
 								:title="issueTitle(r, c)"
@@ -5111,7 +6017,8 @@ defineExpose({
 								lookClass(r, c),
 								foundClass(r, c),
 								filledClass(r, c),
-								entryClass(r, c)
+								entryClass(r, c),
+								previewClass(r, c)
 							]"
 							:style="cellStyles[c]"
 							:title="issueTitle(r, c)"
@@ -5122,17 +6029,42 @@ defineExpose({
 					<div
 						v-if="newRowHeight > 0"
 						class="tabula-grid-new-row"
-						role="button"
-						:aria-label="GRID_TEXT[locale].newRow"
 						:style="{ transform: `translateY(${totalHeight}px)`, height: `${newRowHeight}px` }"
 						@mousedown.stop="onNewRowDown"
 						@dblclick.stop
 					>
-						<span
-							class="tabula-grid-new-row-text"
-							:style="{ left: `${gutterWidth}px` }"
-							v-text="GRID_TEXT[locale].newRow"
-						/>
+						<div class="tabula-grid-new-row-text" :style="{ left: `${gutterWidth}px` }">
+							<!-- Its own keys, clicks and clipboard: none of them are the sheet's. -->
+							<span
+								class="tabula-grid-add"
+								@mousedown.stop
+								@keydown.stop
+								@copy.stop
+								@cut.stop
+								@paste.stop
+								@contextmenu.stop
+							>
+								<input
+									v-model="addCount"
+									class="tabula-grid-add-count"
+									type="text"
+									inputmode="numeric"
+									maxlength="5"
+									:aria-label="GRID_TEXT[locale].addRowsCount"
+									@focus="($event.target as HTMLInputElement).select()"
+									@keydown.enter.prevent="onAddRows"
+									@keydown.esc="focusInput"
+								/>
+								<button type="button" class="tabula-grid-add-button" @click="onAddRows">
+									{{ GRID_TEXT[locale].addRows }}
+								</button>
+							</span>
+							<span
+								role="button"
+								:aria-label="GRID_TEXT[locale].newRow"
+								v-text="GRID_TEXT[locale].newRow"
+							/>
+						</div>
 					</div>
 					<div v-if="rangeParts.free" class="tabula-grid-range" :style="rangeParts.free" />
 					<div v-if="active && !activePinned" class="tabula-grid-active" :style="activeStyle" />
@@ -5151,8 +6083,8 @@ defineExpose({
 						ref="editor"
 						v-model="draft"
 						class="tabula-grid-input"
-						:class="editing ? ['is-editing', cellClasses[editing.col]] : undefined"
-						:style="editing ? editorStyle : inputStyle"
+						:class="editing && !panelOpen ? ['is-editing', cellClasses[editing.col]] : undefined"
+						:style="editing && !panelOpen ? editorStyle : inputStyle"
 						:aria-label="inputLabel"
 						:role="listField || entryField ? 'combobox' : undefined"
 						:aria-autocomplete="listField || entryField ? 'list' : undefined"
@@ -5179,7 +6111,12 @@ defineExpose({
 				</div>
 			</div>
 		</div>
-		<ScrollThumbs :target="scroller" :inset-top="headerHeight" :inset-left="gutterWidth + pinnedWidth" />
+		<ScrollThumbs
+			:target="scroller"
+			:inset-top="headerHeight"
+			:inset-left="gutterWidth + pinnedWidth"
+			:lane="LANE"
+		/>
 		<div v-if="columnTotals" class="tabula-grid-totals" role="row" :style="{ height: `${rowH}px` }">
 			<template v-for="c in [...pinnedCols, ...visibleCols.filter(col => col >= pinnedCount)]" :key="c">
 				<div
@@ -5237,54 +6174,108 @@ defineExpose({
 				</svg>
 			</li>
 		</ul>
-		<ul
-			v-if="listOpen"
-			:id="listId"
-			ref="suggestionList"
-			class="tabula-grid-list tabula-scroll"
-			:class="{ 'is-multiple': picked }"
-			role="listbox"
-			:aria-multiselectable="picked ? 'true' : undefined"
+		<div
+			v-if="listOpen || panelOpen"
+			ref="picker"
+			class="tabula-grid-picker"
+			:class="{ 'is-panel': panelOpen }"
 			:style="
 				listPlace
-					? { left: `${listPlace.left}px`, top: `${listPlace.top}px`, minWidth: `${listPlace.width}px` }
-					: { visibility: 'hidden' }
+					? {
+							left: `${listPlace.left}px`,
+							top: `${listPlace.top}px`,
+							minWidth: `${listPlace.width}px`,
+							maxHeight: `${listPlace.room}px`
+						}
+					: { opacity: 0, pointerEvents: 'none' }
 			"
+			@mousedown="onPickerDown"
 		>
-			<li
-				v-for="(item, index) in suggestions"
-				:id="`${listId}-${index}`"
-				:key="item.key"
-				class="tabula-grid-option"
-				:class="{
-					'is-highlighted': index === highlighted,
-					'is-disabled': item.disabled,
-					'is-picked': picked?.has(item.key)
-				}"
-				role="option"
-				:aria-selected="picked ? picked.has(item.key) : index === highlighted"
-				:aria-disabled="item.disabled || undefined"
-				@mousedown.prevent="pick(index)"
-				@mousemove="item.disabled || (highlighted = index)"
+			<!-- With few options the box is there for the keys alone; typing shows it. -->
+			<div v-if="panelOpen" class="tabula-grid-picker-search" :class="{ 'is-quiet': !panelSearch }">
+				<svg viewBox="0 0 24 24" aria-hidden="true">
+					<circle cx="11" cy="11" r="6.5" />
+					<path d="m20 20-4.200-4.200" />
+				</svg>
+				<ClearableInput
+					ref="pickerInput"
+					v-model="draft"
+					:locale="locale"
+					type="text"
+					autocomplete="off"
+					spellcheck="false"
+					role="combobox"
+					aria-autocomplete="list"
+					aria-expanded="true"
+					:aria-controls="listId"
+					:aria-activedescendant="highlighted >= 0 ? `${listId}-${highlighted}` : undefined"
+					:aria-label="`${GRID_TEXT[locale].pickSearch}: ${listField?.label ?? ''}`"
+					:placeholder="GRID_TEXT[locale].pickSearch"
+					@keydown="onInputKeydown"
+					@blur="onInputBlur"
+				/>
+			</div>
+			<ul
+				v-if="listOpen"
+				:id="listId"
+				ref="suggestionList"
+				class="tabula-grid-list tabula-scroll"
+				:class="{ 'is-multiple': picked }"
+				role="listbox"
+				:aria-multiselectable="picked ? 'true' : undefined"
+				@scroll.passive="onListScroll"
 			>
-				<span v-if="picked" class="tabula-grid-option-check" aria-hidden="true" />
-				<span class="tabula-grid-option-label">
-					<template v-for="(part, at) in marked(item.label)" :key="at">
-						<mark v-if="part.hit" class="tabula-grid-option-hit">{{ part.text }}</mark>
-						<template v-else>{{ part.text }}</template>
-					</template>
-				</span>
-				<span v-if="item.description" class="tabula-grid-option-description">
-					<template v-for="(part, at) in marked(item.description)" :key="at">
-						<mark v-if="part.hit" class="tabula-grid-option-hit">{{ part.text }}</mark>
-						<template v-else>{{ part.text }}</template>
-					</template>
-				</span>
-			</li>
-			<li v-if="listNote" class="tabula-grid-list-note" role="presentation">{{ GRID_TEXT[locale][listNote] }}</li>
-			<li v-if="picked" class="tabula-grid-list-note" role="presentation">{{ GRID_TEXT[locale].pickHint }}</li>
-		</ul>
-		<ScrollThumbs v-if="listOpen" :target="suggestionList" :layer="5" />
+				<li
+					v-for="(item, index) in suggestions"
+					:id="`${listId}-${index}`"
+					:key="item.key"
+					class="tabula-grid-option"
+					:class="{
+						'is-highlighted': index === highlighted,
+						'is-disabled': item.disabled,
+						'is-picked': picked?.has(item.key)
+					}"
+					role="option"
+					:aria-selected="picked ? picked.has(item.key) : index === highlighted"
+					:aria-disabled="item.disabled || undefined"
+					@mousedown.prevent="pick(index)"
+					@mousemove="item.disabled || (highlighted = index)"
+				>
+					<span v-if="picked" class="tabula-grid-option-check" aria-hidden="true" />
+					<svg
+						v-else-if="panelOpen"
+						class="tabula-grid-option-tick"
+						:class="{ 'is-current': item.key === currentKey }"
+						viewBox="0 0 24 24"
+						aria-hidden="true"
+					>
+						<path d="m5 12.500 4.500 4.500L19 7.500" />
+					</svg>
+					<span class="tabula-grid-option-label">
+						<template v-for="(part, at) in marked(item.label)" :key="at">
+							<mark v-if="part.hit" class="tabula-grid-option-hit">{{ part.text }}</mark>
+							<template v-else>{{ part.text }}</template>
+						</template>
+					</span>
+					<span v-if="item.description" class="tabula-grid-option-description">
+						<template v-for="(part, at) in marked(item.description)" :key="at">
+							<mark v-if="part.hit" class="tabula-grid-option-hit">{{ part.text }}</mark>
+							<template v-else>{{ part.text }}</template>
+						</template>
+					</span>
+				</li>
+				<li v-if="listNote" class="tabula-grid-list-note" role="presentation">
+					{{ GRID_TEXT[locale][listNote] }}
+				</li>
+				<li v-if="picked" class="tabula-grid-list-note" role="presentation">
+					{{ GRID_TEXT[locale].pickHint }}
+				</li>
+			</ul>
+			<ScrollThumbs v-if="listOpen" :target="suggestionList" :layer="5" />
+			<div v-if="panelOpen && currentKey !== null" class="tabula-grid-picker-foot">
+				<button type="button" tabindex="-1" @click="emptyCell">{{ GRID_TEXT[locale].emptyCell }}</button>
+			</div>
+		</div>
 		<template v-if="entryField && entryPlace">
 			<p
 				v-if="entryOutcome && entryPlace.docked === null"
@@ -5329,7 +6320,21 @@ defineExpose({
 				@insert="insertAtCaret"
 			/>
 		</template>
-		<div v-if="entryNotice" class="tabula-grid-entry-notice" role="status">
+		<div v-if="arrivingNotice" class="tabula-grid-entry-notice is-arriving" role="status">
+			<p class="tabula-grid-entry-line">
+				<span v-text="GRID_TEXT[locale].arriving" />
+			</p>
+			<button
+				type="button"
+				class="tabula-grid-entry-close"
+				:aria-label="GRID_TEXT[locale].entryClose"
+				:title="GRID_TEXT[locale].entryClose"
+				@click="closeArrivingNotice"
+			>
+				<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg>
+			</button>
+		</div>
+		<div v-else-if="entryNotice" class="tabula-grid-entry-notice" role="status">
 			<p v-if="entryNoticeLines.written" class="tabula-grid-entry-line">
 				<span v-text="entryNoticeLines.written" />
 				<button type="button" class="tabula-grid-entry-action" @click="undoEntry">
@@ -5360,10 +6365,24 @@ defineExpose({
 			:style="{ left: `${columnMenu.left}px`, top: `${columnMenu.top}px` }"
 			@keydown="onMenuKeydown"
 		>
-			<button type="button" role="menuitem" class="tabula-grid-menu-sort-asc" @click="columnAction('sortAsc')">
+			<button
+				type="button"
+				role="menuitem"
+				class="tabula-grid-menu-sort-asc"
+				:disabled="arriving !== null"
+				:title="arriving ? GRID_TEXT[locale].arrivingItem : undefined"
+				@click="columnAction('sortAsc')"
+			>
 				{{ GRID_TEXT[locale].sortAsc }}
 			</button>
-			<button type="button" role="menuitem" class="tabula-grid-menu-sort-desc" @click="columnAction('sortDesc')">
+			<button
+				type="button"
+				role="menuitem"
+				class="tabula-grid-menu-sort-desc"
+				:disabled="arriving !== null"
+				:title="arriving ? GRID_TEXT[locale].arrivingItem : undefined"
+				@click="columnAction('sortDesc')"
+			>
 				{{ GRID_TEXT[locale].sortDesc }}
 			</button>
 			<button
@@ -5376,7 +6395,14 @@ defineExpose({
 				{{ GRID_TEXT[locale].sortClear }}
 			</button>
 			<span class="tabula-grid-menu-line" role="separator" />
-			<button type="button" role="menuitem" class="tabula-grid-menu-filter" @click="columnAction('filter')">
+			<button
+				type="button"
+				role="menuitem"
+				class="tabula-grid-menu-filter"
+				:disabled="arriving !== null"
+				:title="arriving ? GRID_TEXT[locale].arrivingItem : undefined"
+				@click="columnAction('filter')"
+			>
 				{{ GRID_TEXT[locale].filter }}
 			</button>
 			<button
@@ -5421,7 +6447,10 @@ defineExpose({
 			class="tabula-grid-menu tabula-grid-context"
 			role="menu"
 			:aria-label="GRID_TEXT[locale].cellMenu"
-			:style="{ left: `${contextMenu.left}px`, top: `${contextMenu.top}px` }"
+			:style="{
+				left: `${contextMenu.left - contextMenu.origin.left}px`,
+				top: `${contextMenu.top - contextMenu.origin.top}px`
+			}"
 			@keydown="onContextKeydown"
 			@contextmenu.prevent
 		>
@@ -5512,16 +6541,29 @@ defineExpose({
 			<div v-if="filterPanel.range" class="tabula-grid-filter-range">
 				<label>
 					<span>{{ GRID_TEXT[locale].from }}</span>
-					<input v-model="filterFrom" class="tabula-grid-filter-from" type="text" autocomplete="off" />
+					<ClearableInput
+						v-model="filterFrom"
+						:locale="locale"
+						class="tabula-grid-filter-from"
+						type="text"
+						autocomplete="off"
+					/>
 				</label>
 				<label>
 					<span>{{ GRID_TEXT[locale].to }}</span>
-					<input v-model="filterTo" class="tabula-grid-filter-to" type="text" autocomplete="off" />
+					<ClearableInput
+						v-model="filterTo"
+						:locale="locale"
+						class="tabula-grid-filter-to"
+						type="text"
+						autocomplete="off"
+					/>
 				</label>
 			</div>
 			<p v-if="filterProblem" class="tabula-grid-filter-problem" role="alert">{{ filterProblem }}</p>
-			<input
+			<ClearableInput
 				v-model="filterSearch"
+				:locale="locale"
 				class="tabula-grid-filter-search"
 				type="search"
 				autocomplete="off"
@@ -6098,6 +7140,83 @@ defineExpose({
 	background: var(--tabula-range-bg);
 }
 
+/* How many rows to add, and the button that adds them. */
+.tabula-grid-add {
+	display: inline-flex;
+	gap: 4px;
+	align-items: center;
+	margin-right: 14px;
+	vertical-align: top;
+	height: calc(var(--tabula-row-height) - 1px);
+	font-style: normal;
+	cursor: default;
+}
+
+.tabula-grid-add-count,
+.tabula-grid-add-button {
+	box-sizing: border-box;
+	height: calc(var(--tabula-row-height) - 7px);
+	border: 1px solid var(--tabula-head-line);
+	border-radius: 5px;
+	background: var(--tabula-bg);
+	color: var(--tabula-fg);
+	font: inherit;
+	font-variant-numeric: tabular-nums;
+	line-height: 1;
+	transition:
+		border-color 0.15s ease,
+		background-color 0.15s ease,
+		color 0.15s ease;
+}
+
+.tabula-grid-add-count {
+	width: 4.4em;
+	padding: 0 6px;
+	outline: none;
+	text-align: right;
+	cursor: text;
+}
+
+.tabula-grid-add-button {
+	padding: 0 10px;
+	font-weight: 500;
+	cursor: pointer;
+}
+
+.tabula-grid-add-button:hover {
+	border-color: var(--tabula-accent);
+	background: color-mix(in srgb, var(--tabula-accent) 12%, var(--tabula-bg));
+	color: var(--tabula-accent-text);
+}
+
+.tabula-grid-add-button:active {
+	background: color-mix(in srgb, var(--tabula-accent) 22%, var(--tabula-bg));
+}
+
+.tabula-grid-add-button:focus-visible {
+	outline: 2px solid var(--tabula-accent);
+	outline-offset: 1px;
+}
+
+.tabula-grid-add-count:hover,
+.tabula-grid-add-count:focus {
+	border-color: var(--tabula-accent);
+}
+
+/* A phone zooms in on a field with smaller text than this. */
+@media (pointer: coarse) {
+	.tabula-grid-add-count {
+		font-size: 16px;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.tabula-grid-add-count,
+	.tabula-grid-add-button {
+		transition: none;
+	}
+}
+
 /* The words stay in sight while the sheet scrolls sideways. */
 .tabula-grid-new-row-text {
 	position: sticky;
@@ -6166,6 +7285,27 @@ defineExpose({
 
 .tabula-grid-cell.is-right {
 	text-align: right;
+}
+
+/*
+ * A cell picked from a list: an arrow at its right, where a press opens the list. An image rather
+ * than an element, so a screen of such cells costs nothing more to draw; its grey reads on both
+ * themes. Named twice, so a cell's own tint leaves it in place.
+ */
+.tabula-grid .tabula-grid-cell.is-pick {
+	padding-right: 22px;
+	background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%238b94a1' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+	background-position: right 5px center;
+	background-repeat: no-repeat;
+	background-size: 12px;
+}
+
+.tabula-grid .tabula-grid-row.is-locked .tabula-grid-cell.is-pick {
+	background-image: none;
+}
+
+.tabula-grid-body.is-over-pick {
+	cursor: pointer;
 }
 
 .tabula-grid-cell.is-center {
@@ -6695,8 +7835,15 @@ defineExpose({
 }
 
 /* A formula typed with "=": its result over the editor, its help under it. */
+/* These two are lifted over their cell by a transform, which an animated one would take the place of. */
+@keyframes tabula-grid-appear {
+	from {
+		opacity: 0;
+	}
+}
+
 .tabula-grid-entry-result {
-	animation: tabula-grid-drop 0.12s ease-out;
+	animation: tabula-grid-appear 0.12s ease-out;
 	position: absolute;
 	z-index: 6;
 	max-width: 520px;
@@ -6731,7 +7878,7 @@ defineExpose({
 }
 
 .tabula-grid-entry {
-	animation: tabula-grid-drop 0.12s ease-out;
+	animation: tabula-grid-appear 0.12s ease-out;
 	position: absolute;
 	z-index: 6;
 	width: max-content;
@@ -6842,22 +7989,170 @@ defineExpose({
 }
 
 /* The list under the editor: options, or a lookup's records. */
-.tabula-grid-list {
+.tabula-grid-picker {
 	animation: tabula-grid-drop 0.12s ease-out;
 	position: absolute;
 	z-index: 5;
+	display: flex;
+	flex-direction: column;
 	box-sizing: border-box;
-	max-width: 420px;
-	max-height: 280px;
-	margin: 0;
-	padding: 2px 0;
-	overflow: auto;
+	max-width: min(420px, calc(100% - 8px));
+	overflow: hidden;
 	border: 1px solid var(--tabula-head-line);
 	border-radius: 0 0 var(--tabula-radius) var(--tabula-radius);
 	background: var(--tabula-bg);
 	box-shadow: 0 6px 18px rgb(0 0 0 / 14%);
-	list-style: none;
 	user-select: none;
+}
+
+/* Opened on a cell rather than typed for: a window of its own, with a box to search in. */
+.tabula-grid-picker.is-panel {
+	width: max-content;
+	border-radius: calc(var(--tabula-radius) + 2px);
+	box-shadow: 0 10px 28px rgb(0 0 0 / 18%);
+}
+
+.tabula-grid-picker-search {
+	display: flex;
+	flex: none;
+	align-items: center;
+	gap: 8px;
+	padding: 8px 8px 8px 12px;
+	border-bottom: 1px solid var(--tabula-line);
+}
+
+.tabula-grid-picker-search svg {
+	flex: none;
+	width: 15px;
+	height: 15px;
+	fill: none;
+	stroke: var(--tabula-muted);
+	stroke-linecap: round;
+	stroke-width: 2;
+}
+
+.tabula-grid-picker-search .tabula-clearable {
+	flex: 1;
+	min-width: 190px;
+}
+
+.tabula-grid-picker-search input {
+	height: 28px;
+	padding: 0;
+	border: 0;
+	outline: none;
+	background: transparent;
+	color: inherit;
+	font: inherit;
+	user-select: text;
+}
+
+.tabula-grid-picker-search.is-quiet {
+	position: absolute;
+	height: 0;
+	padding: 0;
+	overflow: hidden;
+	border: 0;
+	opacity: 0;
+}
+
+.tabula-grid-picker-foot {
+	flex: none;
+	padding: 4px;
+	border-top: 1px solid var(--tabula-line);
+}
+
+.tabula-grid-picker-foot button {
+	width: 100%;
+	min-height: 30px;
+	padding: 0 10px;
+	border: 0;
+	border-radius: var(--tabula-radius);
+	background: transparent;
+	color: var(--tabula-required);
+	font: inherit;
+	text-align: left;
+	cursor: pointer;
+	transition: background-color 0.12s ease;
+}
+
+.tabula-grid-picker-foot button:hover {
+	background: var(--tabula-error-bg);
+}
+
+.tabula-grid-list {
+	flex: 1;
+	box-sizing: border-box;
+	min-height: 0;
+	max-height: 280px;
+	margin: 0;
+	padding: 2px 0;
+	overflow: auto;
+	/* Scrolled to its end, it does not go on to scroll the page. */
+	overscroll-behavior: contain;
+	list-style: none;
+}
+
+/* The record the cell holds now; the room is kept before the others, so their names line up. */
+.tabula-grid-option-tick {
+	flex: none;
+	align-self: center;
+	width: 14px;
+	height: 14px;
+	margin-right: -2px;
+	fill: none;
+	stroke: var(--tabula-accent-text);
+	stroke-linecap: round;
+	stroke-linejoin: round;
+	stroke-width: 2.4;
+	opacity: 0;
+}
+
+.tabula-grid-option-tick.is-current {
+	opacity: 1;
+}
+
+.tabula-grid-picker.is-panel .tabula-grid-option {
+	justify-content: flex-start;
+	min-height: 30px;
+	box-sizing: border-box;
+}
+
+.tabula-grid-picker.is-panel .tabula-grid-option-label {
+	flex: none;
+	max-width: 100%;
+}
+
+.tabula-grid-picker.is-panel .tabula-grid-option-description {
+	min-width: 0;
+	margin-left: auto;
+	padding-left: 14px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+/* A finger's height on a touch screen, and text it does not zoom in on. */
+@media (pointer: coarse) {
+	.tabula-grid-picker.is-panel .tabula-grid-option,
+	.tabula-grid-picker-foot button {
+		min-height: 44px;
+	}
+
+	.tabula-grid-picker.is-panel .tabula-grid-option {
+		align-items: center;
+	}
+
+	.tabula-grid-picker-search input {
+		height: 40px;
+		font-size: 16px;
+	}
+}
+
+/* What a cell would hold, shown before it is written. */
+.tabula-grid-cell.is-preview {
+	background: var(--tabula-success-bg);
+	color: var(--tabula-success-mark);
+	font-style: normal;
 }
 
 .tabula-grid-option {

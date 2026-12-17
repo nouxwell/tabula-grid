@@ -95,6 +95,24 @@ describe("Selection", () => {
 		expect(selection.active).toEqual({ row: 0, col: 0 })
 	})
 
+	it("keeps reaching the last row while a sheet is still loading, when it did with several rows", () => {
+		const selection = new Selection(10, 3)
+
+		selection.selectColumns(1)
+		selection.resize(25, 3, { follow: true })
+		expect(selection.range).toEqual({ top: 0, bottom: 24, left: 1, right: 1 })
+		expect(selection.active).toEqual({ row: 0, col: 1 })
+
+		// One cell of the last row is that cell, and a size told without it changes nothing.
+		selection.moveTo(24, 0)
+		selection.resize(40, 3, { follow: true })
+		expect(selection.range).toEqual({ top: 24, bottom: 24, left: 0, right: 0 })
+
+		selection.selectColumns(2)
+		selection.resize(50, 3)
+		expect(selection.range?.bottom).toBe(39)
+	})
+
 	describe("jump, as Ctrl and an arrow", () => {
 		// One column: filled, filled, filled, empty, empty, filled, empty.
 		const column = [true, true, true, false, false, true, false]

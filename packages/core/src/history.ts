@@ -1,15 +1,16 @@
 import { TabulaError } from "./errors.js"
 import { Listeners } from "./listeners.js"
 import { LOOKUP_ORIGIN } from "./lookup.js"
-import type { RowStore, StoreChange } from "./rows.js"
+import { LOAD_ORIGIN, type RowStore, type StoreChange } from "./rows.js"
 
 export interface UndoHistoryOptions {
 	/** How many steps can be taken back; the oldest is forgotten past that. 100 by default. */
 	readonly limit?: number
 	/**
 	 * Whether a change belongs to the step before it rather than being a step of its own. By default,
-	 * a lookup matching the names an edit put in (`"lookup"`): one Ctrl+Z takes back both. Formulas
-	 * need no joining: what they work out is part of the edit's own change.
+	 * a lookup matching the names an edit put in (`"lookup"`), and the row a sheet goes on into after
+	 * an edit of its last one (`"grow"`): one Ctrl+Z takes back both. Formulas need no joining: what
+	 * they work out is part of the edit's own change.
 	 */
 	readonly joins?: (change: StoreChange) => boolean
 }
@@ -18,6 +19,9 @@ export interface UndoHistoryOptions {
 export const UNDO_ORIGIN = "undo"
 /** The origin of the change that makes a step again. */
 export const REDO_ORIGIN = "redo"
+
+/** The origin of the row added under the last one as typing goes on past it: it joins what was typed. */
+export const GROW_ORIGIN = "grow"
 
 const DEFAULT_LIMIT = 100
 
@@ -34,7 +38,8 @@ export interface HistoryStep {
 type Step = StoreChange[] | HistoryStep
 
 /**
- * Undo and redo for a sheet: every change to the store is a step, whoever made it.
+ * Undo and redo for a sheet: every change to the store is a step, whoever made it, but for rows the
+ * sheet was still loading (`LOAD_ORIGIN`).
  *
  * A step is one transaction, so a paste of 500 rows goes back in one go, the rows it added included.
  * A change that follows from the one before, such as a lookup matching the names a paste put in,
@@ -71,7 +76,7 @@ export class UndoHistory {
 
 		this.#store = store
 		this.#limit = limit
-		this.#joins = options.joins ?? (change => change.origin === LOOKUP_ORIGIN)
+		this.#joins = options.joins ?? (change => change.origin === LOOKUP_ORIGIN || change.origin === GROW_ORIGIN)
 		this.#stop = store.subscribe(change => this.#record(change))
 	}
 
@@ -227,7 +232,8 @@ export class UndoHistory {
 	}
 
 	#record(change: StoreChange): void {
-		if (change.revision === this.#making) {
+		// Rows still loading go under the others, so the steps made meanwhile hold, both ways.
+		if (change.revision === this.#making || change.origin === LOAD_ORIGIN) {
 			return
 		}
 

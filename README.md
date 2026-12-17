@@ -144,10 +144,16 @@ wrapped in `ref()`: the grid subscribes to the store rather than watching it.
 - **Keyboard, as in Excel.** Arrows, Shift to extend, Ctrl and an arrow to jump, Home, End,
   Ctrl+Home, Page Up and Down, Ctrl+A, Shift+Space and Ctrl+Space. Typing replaces a cell, F2 edits
   it, Enter and Tab commit and move, Escape cancels. Text from an input method or dictation works
-  like typed text. At the last column Tab leaves the grid.
+  like typed text. From the last column Tab goes on to the first cell of the row below, and Shift+Tab
+  back; at the sheet's last cell Tab leaves the grid, so the keyboard always has a way out (Ctrl+End,
+  then Tab). Where the grid adds rows (`new-row`), Enter and Tab go on from a last row with something
+  in it into a new one, undone together with what was typed.
 - **Clipboard.** Copy gives text a spreadsheet reads. A pasted block lands at the top left of the
   selection, one pasted value fills the whole selection, and a paste that runs past the last row
   adds the rows it needs. A read-only column is passed over and keeps its values.
+- **Selecting by dragging.** At the sheet's edge and past it the sheet scrolls on under the drag, down,
+  up, sideways or both at once, the faster the further out. So it does for row numbers, column
+  headers and the fill handle.
 - **Filling, as in Excel.** Drag the square on the selection's corner down, up, across, or across
   the corner to fill a block (down first, then across from every row reached): numbers
   with one step between them go on by it (10, 20 gives 30, 40), a date goes on a day at a time,
@@ -225,7 +231,111 @@ wrapped in `ref()`: the grid subscribes to the store rather than watching it.
 
 With Nuxt, add `@nouxwell/tabula-nuxt` to `modules` and `<TabulaGrid>`, `<TabulaIssues>`,
 `<TabulaFormulaBar>`, `<TabulaStatusBar>`, `<TabulaPreview>`, `<TabulaDraftMapping>`,
-`<TabulaSheetTabs>` and `<TabulaFind>` are available everywhere, drawn in the browser only.
+`<TabulaSheetTabs>`, `<TabulaFind>`, `<TabulaToolbar>`, `<TabulaFilters>`, `<TabulaColumnFill>`,
+`<TabulaChanges>`, `<TabulaClashes>` and `<TabulaWorkspace>` are available everywhere, drawn in the browser only.
+
+### A whole sheet in one component
+
+`TabulaWorkspace` puts the parts below together: the tools, the formula bar, find and replace, the
+filters in use, the grid, its issues or the filling of a column beside it, tabs when there are
+several sheets, and the status bar. `createGridSheet` makes what it draws from a schema and rows.
+
+```vue
+<script setup lang="ts">
+import { ModuleSchema, VALUE_SETTINGS } from "@nouxwell/tabula-core"
+import { openGridSheet, TabulaWorkspace, type GridSheet } from "@nouxwell/tabula-vue"
+import "@nouxwell/tabula-vue/style.css"
+import { shallowRef } from "vue"
+
+const sheet = shallowRef<GridSheet | null>(null) // null: the workspace says it is loading
+
+openGridSheet({
+  schema: ModuleSchema.from(json),
+  rows,
+  settings: VALUE_SETTINGS.tr,
+  lookups: { search, resolve }
+}).then(made => (sheet.value = made))
+
+function send() {
+  post(sheet.value.rowsToSend().map(rowId => sheet.value.store.values(rowId))) // the rows changed
+}
+</script>
+
+<template>
+  <div style="height: 80vh">
+    <TabulaWorkspace :sheet="sheet" @notice="text => toast(text)" />
+  </div>
+</template>
+```
+
+- **The sheet** is the core's parts put together: `store`, `issues`, `history`, `view`, `changes`,
+  `marks`, `lookups`, with its `columns`, `filters`, `sort` and `shown` rows as refs. `counts`
+  is kept up for a page to show: the rows that hold anything, those changed, those with an error,
+  and those with an error **among the changed**, which is what keeps changes from being sent: what
+  was already missing in a row the user never touched need not. `snapshot()` gives the rows, the
+  rows as loaded, the marks and the columns as plain data, which `createGridSheet` takes again;
+  `onChange` says when to save it.
+- **`openGridSheet`** matches the names in lookup columns to records before the sheet is made, many
+  at a time, so a file of 5,000 rows starts with its records in place and nothing counted as
+  changed. A read-only column the record fills is filled too. `createGridSheet` does not wait.
+- **Columns worked out.** The schema's formulas are worked out as the sheet opens, in the rows that come
+  later and as the user types; none of it counts as a change. `functions` takes the application's own,
+  `sheets` what SHEET reads, and `sheet.formulas` is the engine (see [Formulas](#formulas)). A row
+  nobody typed into shows nothing there.
+- **The tools** are `TabulaToolbar`, which an application can place itself over its own grid; `tools`
+  picks among them, and the `tools` slot puts the application's own after them. They bring their own
+  menus and icons and need no other component library.
+- **The rest of a column.** A value put in a required column that has more empty cells is offered
+  for them all ("387 boş hücre daha var"), as one step to undo; so is a formula typed into one cell.
+  `offer-fill` turns both off. The grid's right-click menu has the first under Doldur, and
+  `fillBlanks()` does it for a button.
+- **Filling a column** (`TabulaColumnFill`, under Toplu düzenle and in the right-click menu): from
+  another column, with one value, with numbers that count on or with a formula; into the empty
+  cells, every row shown or those selected. It says how many cells that is and shows them in place
+  before anything is written, checks a `unique` column as it would be, and asks `check` (below).
+  `planColumnFill()` in the core plans the same for a button of one's own.
+- **Several sheets** are the application's: `tabs` names them, `v-model:active` says which is open,
+  and `sheet` is that one, null while it loads. Given `sheet-of`, which opens a tab's sheet and
+  gives it back, find and replace looks in every tab too.
+- **Where values come from.** `sources` names a column's list, such as `{ account: { label: "Hesap
+planı", count: 2240 } }`: a mark in its header, and the name and how many in its tooltip.
+- **What only the backend knows.** `check: { fields: ["barcode"], check(rows) }`, given to
+  `createGridSheet`, is asked about the rows whose barcode changed, a moment after and 500 at a
+  time, and answers with issues: `[{ rowId, field: "barcode", message }]`. `sheet.checks.settled()`
+  waits for the answers, before the rows are sent.
+- **What an import answered.** `sheet.issues.report("import", [{ rowId, field, message }])` puts its
+  errors on the sheet beside the sheet's own, each until the user changes what it is about.
+  `rowsToSend(false, true)` leaves the rows with an error behind, and
+  `sheet.changes.accept(rowIds)` takes the rows that went as done, so the others are what is left.
+- **Over records the backend has**, such as a filtered list of products opened to raise their prices:
+  `readCellRows(rows, { schema, settings })` reads rows the backend gives as it writes them to an Excel
+  file, with the record's id as `rowId`; `fixed-rows` keeps the sheet to those rows. Before sending,
+  `await sheet.refresh(rows)` with the rows as they are now brings in what others changed meanwhile and
+  answers with `clashes`: the cells the user changed too, each with what it was, what the backend holds
+  and what the user put. They keep the user's value; `{ settle: true }`, once the user was asked, stops
+  finding them again.
+- **A long list, opened at once.** Open the sheet with its first page, then `await sheet.load(page)` for
+  each of the others, in order: they go under the rows there as rows the sheet was loaded with, while
+  the user already types. Give `:arriving="{ done, total }"` meanwhile and null at the end. It shows how
+  far they have come beside the tools, and what would be wrong over half a list waits for the rest:
+  sorting, filtering, find, filling a column. If a page does not come, `{ done, total, failed: true }`
+  says so with a button that emits `resume`; `refreshing: true` is for rows already there, such as a
+  draft's, being brought up to date.
+- **What changed** is `TabulaChanges`: a list of every cell with its old and new value, by column,
+  each put back with a press. Its box finds a line by the row's name, the column or either value, and
+  what was found can be put back at once. `detail-field` names a second field to show under the row's
+  name and search too, such as a description beside a code. `changes.cells()` gives the list, and the
+  grid's right-click menu puts the cells selected back ("Eski değere dön"), which is not undo: what was done since stays.
+- **Which value stays**, when someone else changed the same cells, is `TabulaClashes`: give it the
+  `clashes` `refresh` answered. What the system holds and what the user put stand side by side under the
+  row's name, the user's marked; a press on the other takes it, there and back, and either side is taken
+  for all of them at once. With more than a few there are a search and a list of either side's. The other
+  changes are under a line at the end. The `notice` slot says what happened in the application's words,
+  `row` draws a row's name, and `actions` takes the buttons, such as the one that saves. It is as tall as
+  what it holds, up to its room.
+- `tools` with `"download"` adds a button that emits `download`, for the application to write the file.
+- `notices`, `tools`, `loading` and `status` are slots. Colours come from the same variables as the
+  grid's. It fills the box it is put in.
 
 ### The formula bar and the status bar
 
@@ -317,6 +427,22 @@ view.filter(rowsChanged(changes), "changed") // only the rows changed or added
 A row whose key changes is another row: an added one, while the one it was goes missing.
 `reset()` takes the sheet as it is now as what it is compared with.
 
+**Sent so that nobody's work is lost.** A row sent whole writes back what the user never touched, over
+what someone else put there meanwhile. `changes.patches(rowIds)` gives the cells changed alone, each with
+what the user saw in it (`was`), and a backend looks once more right before it writes:
+
+```ts
+// In the browser: what changed, then the rows as they are now for the sheet to take in.
+const patches = sheet.changes.patches(sheet.rowsToSend(false, true))
+const { saved, rows } = await post(patches)
+sheet.changes.accept(patches.filter(patch => saved.includes(patch.rowId)))
+const { clashes } = await sheet.refresh(rows, { settle: true }) // for TabulaClashes, when there are any
+
+// On a backend that runs JavaScript. Any other compares each value in `was` with its own.
+if (patchClashes(schema, patch, current, settings).length > 0) refuse(patch.rowId)
+else write(patch.rowId, { ...current, ...patch.values })
+```
+
 ### Colours
 
 The grid and the issue panel keep colour for what it says: neutral greys for the sheet, one green
@@ -348,7 +474,8 @@ with an issue are worked out from them. Both components carry the class `tabula-
 
 Scroll bars are thin, as the CRM's, and the pointer turns into a hand over them: the grid and the
 panel hide the browser's own and draw their thumbs, which can be dragged, while wheel, keys and touch
-scroll as before. `--tabula-scrollbar`, `--tabula-scrollbar-hover` and `--tabula-scrollbar-size`
+scroll as before. The sheet's are in strips of their own beside the cells, only on the sides that
+scroll; pressed beside the thumb, a strip turns a page. `--tabula-scrollbar`, `--tabula-scrollbar-hover` and `--tabula-scrollbar-size`
 (5px) change them.
 
 Where the accent carries words, on a link or a button, the grid takes it a step towards the text
@@ -658,8 +785,34 @@ preview before anything is sent.
 
 ## Importing and exporting
 
-CSV is read and written in the browser; an xlsx file goes to the application's backend, which
-reads it with nouxwell/tabula and answers with rows in the module's own values, ready for the store.
+CSV is read and written in the browser by the package itself; an xlsx file through SheetJS, which the
+application passes in, or by the application's backend with nouxwell/tabula.
+
+```ts
+const XLSX = await import("xlsx") // the application's own copy: the package depends on none
+
+const file = readSheetFile(XLSX, await upload.arrayBuffer(), { schema, settings })
+// file.rows for a RowStore; file.ignored: headers no field has; file.missing: fields with no column.
+// A column nobody types into is in neither: its value is the record's or the formula's, not the file's.
+
+const bytes = writeSheetFile(XLSX, { schema, settings, store, rowIds: sheet.rowsToSend() })
+```
+
+- **The template's layout.** A file nouxwell/tabula wrote, a template filled in or an export, is told
+  by its hidden row of keys; any other by its first row's headers, labels or keys in any case, in
+  whichever sheet names the most fields. `writeSheetFile` writes that layout, which the library's
+  importer reads back: an application that already imports Excel files takes the sheet as one.
+- **Only the rows asked for.** With `rowIds` the others stay in the file as blank rows, which an
+  import passes over, so that a row keeps its number.
+- **What the user changed, for an import that looks before it writes.** With
+  `patches: sheet.changes.patches(rowIds)` a second, hidden sheet, `SEEN_SHEET`, says which cells the
+  user changed and what they saw there. The importer leaves the others as it has them, and tells which
+  of the changed ones somebody else changed since: see [what the user changed](#what-the-user-changed).
+- **In a worker.** Neither touches the page, and what `readSheetFile` returns is plain data: a large
+  file is read in a web worker while the page goes on. 5,000 rows of 36 columns take about 0.7
+  seconds, most of it SheetJS's own.
+
+And CSV:
 
 ```ts
 const table = parseCsv(decodeText(new Uint8Array(await file.arrayBuffer())))
@@ -707,7 +860,9 @@ const csv = toCsv(exportTable({ store, fields, rowIds, settings }), { delimiter:
 A row holding nothing anyone gave it, every field empty or at its default (`isBlankRow`), is
 neither checked nor sent: a new row nobody typed into, or a pasted block's empty line, says nothing
 until something is in it, and then it is checked whole. The grid's `new-row` draws a row after the
-last that adds one when pressed, and a sheet with no rows takes a paste from its first cell.
+last that adds one when pressed, or as many as are typed beside its "satır ekle" button (50 to begin
+with, at most 5,000 at a time, one step to undo; `addRows(n)` does it for a button of the host's own),
+and a sheet with no rows takes a paste from its first cell.
 
 ## Formulas
 
@@ -746,6 +901,8 @@ const formulas = new FormulaEngine({
   functions: { MARGIN: ([price, cost]) => formulaNumber(margin(numberArgument(price), numberArgument(cost))) }
 })
 ```
+
+The sheet of `createGridSheet` and `openGridSheet` does both itself.
 
 What the browser works out is shown to the user and sent like any value, never trusted: the
 backend works it out again. A field with `submit: false` is not sent at all.
@@ -863,7 +1020,8 @@ const lookups = new LookupResolver({
   schema,
   store,
   adapters: {
-    search: ({ lookup, query, limit }, { signal }) => api.get(`/lookups/${lookup}`, { query, limit }, { signal }),
+    search: ({ lookup, query, limit, offset }, { signal }) =>
+      api.get(`/lookups/${lookup}`, { query, limit, offset }, { signal }),
     resolve: ({ lookup, labels }) => api.post(`/lookups/${lookup}/resolve`, { labels })
   }
 })
@@ -901,8 +1059,18 @@ const lookups = new LookupResolver({
   }
   ```
 
-An options field lists its choices the same way, filtered as the user types; Alt+Down opens the
-whole list.
+An options field lists its choices the same way, filtered as the user types. A cell of either has an
+arrow at its right: a press there, or Alt+Down, opens the list in a window of its own, with a box to
+search in, a tick by what the cell holds and a way to empty it. The cell keeps its value until an
+entry is picked; what is typed in the box is never written. A lookup's list is a search with an empty
+`query`, for which an adapter answers with its first records, or none to show nothing.
+
+The records come 20 at a time: `offset` is how many were sent already, as the list is scrolled to
+its end. An adapter that does not know it sends the first ones again; the list then ends there and
+says to narrow the search.
+
+`LookupResolver.matchRows(rows)` matches the names in rows that are not in the sheet yet, such as a
+file's, each name asked for once and 200 in a request.
 
 ## Drafts
 
@@ -1141,8 +1309,9 @@ through what the schema's min 0 refuses`, `columns[0].key: "note" is a field of 
   replace them. Its `columns.formats` lie under every user's own formats whatever view is open (see
   [How cells look](#how-cells-look)).
 - **Defaults.** A field's `default` (the schema's own, or one a template gives) fills new rows:
-  the rows a paste adds past the last, and the rows an import brings (`withDefaults(schema, rows)`),
-  where they give no value. A row already there is never changed by it.
+  the blank rows a sheet of `createGridSheet` starts with, the rows a paste adds past the last, and
+  the rows an import brings (`withDefaults(schema, rows)`), where they give no value. A row holding
+  nothing but defaults still counts as blank. A row already there is never changed by it.
 - **The backend checks again.** A template's narrower limits are checked in the browser here. A
   backend that takes templates checks them too before it writes; nouxwell/tabula does not read
   templates yet.

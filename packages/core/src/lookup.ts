@@ -3,7 +3,7 @@ import type { AdapterContext } from "./contract.js"
 import { TabulaError } from "./errors.js"
 import { sequence } from "./ids.js"
 import { Listeners } from "./listeners.js"
-import type { CellWrite, RowId, RowStore, StoreChange } from "./rows.js"
+import { LOAD_ORIGIN, type CellWrite, type RowId, type RowInit, type RowStore, type StoreChange } from "./rows.js"
 import type { FieldSchema, LookupField, ModuleSchema } from "./schema.js"
 import { toCellValue, type CellValue } from "./value.js"
 import { isLookupValue } from "./values/read.js"
@@ -47,6 +47,11 @@ export interface LookupSearchRequest {
 	readonly field: string
 	readonly query: string
 	readonly limit: number
+	/**
+	 * How many records were sent already, for the next ones of a long list. Left out for the first.
+	 * A backend that does not know it answers with the first ones again, and the list ends there.
+	 */
+	readonly offset?: number
 }
 
 export interface LookupSearchResponse {
@@ -72,7 +77,13 @@ export interface LookupResolveResponse {
 
 /** What an editor needs to list a lookup's records as the user types: a `LookupResolver` is one. */
 export interface LookupSearch {
-	search(field: string, query: string, signal?: AbortSignal, limit?: number): Promise<LookupSearchResponse>
+	search(
+		field: string,
+		query: string,
+		signal?: AbortSignal,
+		limit?: number,
+		offset?: number
+	): Promise<LookupSearchResponse>
 }
 
 /** How a sheet reaches its records. Without `resolve`, names are matched only by picking from the list. */
@@ -97,6 +108,12 @@ export interface LookupResolverOptions {
 	readonly cacheFor?: number
 	readonly now?: () => number
 	readonly createRequestId?: () => string
+}
+
+/** The record a name means: as a cell holds it, and with all it says. */
+interface Matched {
+	readonly record: CellValue
+	readonly item: LookupItem
 }
 
 interface Cached<T> {
@@ -180,12 +197,13 @@ export class LookupResolver implements LookupSearch {
 		return this.#listeners.add(listener)
 	}
 
-	/** Searches the records of a lookup field, for the editor's list. */
+	/** Searches the records of a lookup field, for the editor's list: `limit` of them, past `offset`. */
 	async search(
 		field: string,
 		query: string,
 		signal: AbortSignal = neverAborted(),
-		limit = 20
+		limit = 20,
+		offset = 0
 	): Promise<LookupSearchResponse> {
 		const lookup = this.#lookupOf(field)
 
@@ -193,7 +211,7 @@ export class LookupResolver implements LookupSearch {
 			throw new TabulaError("invalid_argument", `"${field}" is not a lookup field.`)
 		}
 
-		const key = `${lookup.lookup}\u0000${limit}\u0000${clean(query)}`
+		const key = `${lookup.lookup}\u0000${limit}\u0000${offset}\u0000${clean(query)}`
 		const cached = this.#fresh(this.#searches.get(key))
 
 		if (cached) {
@@ -202,7 +220,10 @@ export class LookupResolver implements LookupSearch {
 
 		const requestId = this.#requestId()
 		const answer = await raced(
-			this.#adapters.search({ lookup: lookup.lookup, field, query, limit }, { signal, requestId }),
+			this.#adapters.search(
+				{ lookup: lookup.lookup, field, query, limit, ...(offset > 0 ? { offset } : {}) },
+				{ signal, requestId }
+			),
 			signal
 		)
 		const response = readSearchResponse(answer)
@@ -234,16 +255,88 @@ export class LookupResolver implements LookupSearch {
 
 		this.#matches.set(lookup.lookup, known)
 
-		if (unknown.length > 0) {
+		// As many in a request as a paste's are: a file of thousands of codes is not one request.
+		for (let at = 0; at < unknown.length; at += this.#batchSize) {
+			const part = unknown.slice(at, at + this.#batchSize)
 			const answer = await resolve(
-				{ lookup: lookup.lookup, labels: unknown },
+				{ lookup: lookup.lookup, labels: part },
 				{ signal: neverAborted(), requestId: this.#requestId() }
 			)
 
-			this.#learn(known, unknown, readResolveResponse(answer))
+			this.#learn(known, part, readResolveResponse(answer))
 		}
 
 		return labels.map(label => this.#fresh(known.get(clean(label))) ?? null)
+	}
+
+	/**
+	 * Rows not in the sheet yet, such as a file's, with each name in a lookup field replaced by the
+	 * record it means; one that means none or several stays text, for the sheet to mark. What a record
+	 * says of a field nobody types into is written with it where the row says nothing, as it is when the
+	 * record is picked. A field that can be typed into is left alone: the file has its own word on it.
+	 *
+	 * Matched before the rows go in, a file's records are what the sheet started with. Matched after,
+	 * every row would count as changed.
+	 */
+	async matchRows(rows: readonly RowInit[]): Promise<RowInit[]> {
+		const found = new Map<string, { readonly fills: readonly string[]; readonly records: Map<string, Matched> }>()
+
+		for (const field of this.#schema.fields) {
+			if (field.type !== "lookup" || !this.#adapters.resolve) {
+				continue
+			}
+
+			const fills = field.fills.filter(key => !this.#schema.field(key).editable)
+
+			const names = [
+				...new Set(
+					rows.flatMap(row => {
+						const value = row.values?.[field.key]
+
+						return typeof value === "string" && clean(value) !== "" ? [value] : []
+					})
+				)
+			]
+			const items = await this.match(field.key, names)
+
+			found.set(field.key, {
+				fills,
+				records: new Map(
+					names.flatMap((name, index) => {
+						const item = items[index]
+
+						return item
+							? [[name, { record: Object.freeze({ id: item.id, label: item.label }), item }] as const]
+							: []
+					})
+				)
+			})
+		}
+
+		return rows.map(row => {
+			const values: Record<string, CellValue | undefined> = { ...row.values }
+
+			for (const [key, { fills, records }] of found) {
+				const value = values[key]
+				const matched = typeof value === "string" ? records.get(value) : undefined
+
+				if (!matched) {
+					continue
+				}
+
+				values[key] = matched.record
+
+				for (const each of fills) {
+					const said = matched.item.values?.[each]
+
+					if (said !== undefined && (values[each] ?? "") === "") {
+						values[each] = said
+					}
+				}
+			}
+
+			return { ...row, values }
+		})
 	}
 
 	/** Matches every lookup cell holding a name, such as after a draft is opened. */
@@ -275,7 +368,13 @@ export class LookupResolver implements LookupSearch {
 
 	#onChange(change: StoreChange): void {
 		// An undo puts back what was there; matching it again would be a new change, and end the redo.
-		if (change.origin === "undo" || change.origin === "redo" || change.origin === LOOKUP_ORIGIN) {
+		// Rows still loading were matched before they went in: see `matchRows`.
+		if (
+			change.origin === "undo" ||
+			change.origin === "redo" ||
+			change.origin === LOOKUP_ORIGIN ||
+			change.origin === LOAD_ORIGIN
+		) {
 			return
 		}
 

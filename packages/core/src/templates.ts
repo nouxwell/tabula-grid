@@ -493,6 +493,24 @@ function narrowed(field: FieldSchema, rules: unknown, path: string, problem: Pro
 
 				return
 			}
+			case "maxDecimals": {
+				const value = rule.value
+
+				if (!NUMERIC.has(field.type)) {
+					problem(at, `${kind} does not apply to a ${field.type} field.`)
+				} else if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+					problem(`${at}.value`, "must be a whole number of digits, 0 or more.")
+				} else if (own && "value" in own && value > Number(own.value)) {
+					problem(
+						at,
+						`${kind} ${value} would let through what the schema's ${kind} ${own.value} refuses; a template only narrows.`
+					)
+				} else {
+					result.set(kind, { rule: kind, value })
+				}
+
+				return
+			}
 			case "unique":
 				result.set(kind, { rule: kind })
 
@@ -500,7 +518,7 @@ function narrowed(field: FieldSchema, rules: unknown, path: string, problem: Pro
 			default:
 				problem(
 					`${at}.rule`,
-					`${JSON.stringify(kind)} is not a rule; expected one of min, max, minLength, maxLength, unique.`
+					`${JSON.stringify(kind)} is not a rule; expected one of min, max, minLength, maxLength, maxDecimals, unique.`
 				)
 		}
 	})

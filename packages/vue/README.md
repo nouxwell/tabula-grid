@@ -39,6 +39,16 @@ const validator = new SheetValidator(schema, store, VALUE_SETTINGS.tr)
   it, and writes a value typed there, as a spreadsheet's formula bar. A formula shows by the fields'
   names, each in the colour its column takes in the sheet.
 - **`TabulaStatusBar`** counts the rows and issues and sums and averages the numbers selected.
+- **`TabulaWorkspace`** is a whole sheet in one component: the tools, the formula bar, find and
+  replace, the grid, its issues, tabs and the status bar, over the sheet `createGridSheet` makes
+  from a schema and rows.
+- **`TabulaToolbar`** is the tools alone: undo, bold, colours, alignment, decimals, changes to many
+  cells at once, the columns shown, zoom, and which rows are shown.
+- **`TabulaColumnFill`** fills a column from another, with one value, counting on or with a formula,
+  and shows the cells before it writes them.
+- **`TabulaFilters`** is the filters in use, as a strip over the sheet.
+- **`TabulaChanges`** lists what changed, old value and new, each put back with a press.
+- **`TabulaClashes`** asks which value stays, when someone else changed the same cells.
 - **`TabulaFind`** finds and replaces over the sheet, as a strip: in the cells selected, a column
   or the whole sheet; the grid tints what it finds, and "Replace all" is one Ctrl+Z.
 - **`TabulaSheetTabs`** draws a workbook's sheets as tabs under the sheet, with their errors

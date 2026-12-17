@@ -29,7 +29,13 @@ const module: NuxtModule<ModuleOptions, ModuleOptions, false> = defineNuxtModule
 			"TabulaPreview",
 			"TabulaDraftMapping",
 			"TabulaSheetTabs",
-			"TabulaFind"
+			"TabulaFind",
+			"TabulaToolbar",
+			"TabulaFilters",
+			"TabulaColumnFill",
+			"TabulaChanges",
+			"TabulaClashes",
+			"TabulaWorkspace"
 		]) {
 			addComponent({
 				name: `${options.prefix}${component}`,

@@ -1,5 +1,5 @@
 import { breaksCheck, checkFields, type ConditionOp, type RowCheck, type RowCondition } from "./checks.js"
-import { compareDecimal } from "./decimal.js"
+import { compareDecimal, decimalPlaces } from "./decimal.js"
 import { isFormulaError } from "./formula/error.js"
 import { Listeners } from "./listeners.js"
 import type { RowId, RowStore, StoreChange } from "./rows.js"
@@ -26,6 +26,7 @@ export type LocalIssueCode =
 	| "max_value"
 	| "min_length"
 	| "max_length"
+	| "max_decimals"
 	| "not_unique"
 	| "formula_error"
 	| "check_filled"
@@ -582,6 +583,10 @@ export function checkValue(rowId: RowId, field: FieldSchema, value: CellValue, s
 			: []
 	}
 
+	if (field.rules.length === 0) {
+		return []
+	}
+
 	const issues: Issue[] = []
 	// The rules hold for the value the backend is sent: a host's "1.234,5" is 1234.5 against a maximum.
 	const sent = canonicalValue(field, value, settings)
@@ -651,6 +656,24 @@ function checkRule(rowId: RowId, field: FieldSchema, rule: FieldRule, value: Cel
 			}
 
 			return null
+		}
+		case "maxDecimals": {
+			const number = decimalText(value)
+			const digits = number === null ? 0 : decimalPlaces(number)
+
+			return number !== null && digits > rule.value
+				? cellIssue(
+						rowId,
+						field,
+						"max_decimals",
+						`${number} has more than ${rule.value} digits after the point.`,
+						{
+							value: number,
+							max: String(rule.value),
+							digits: String(digits)
+						}
+					)
+				: null
 		}
 		case "unique":
 			return null

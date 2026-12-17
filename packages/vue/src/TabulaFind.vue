@@ -10,9 +10,10 @@ import {
 	type ValueSettings
 } from "@nouxwell/tabula-core"
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, toRaw, watch, type PropType } from "vue"
+import ClearableInput from "./ClearableInput.vue"
 import { FIND_TEXT, type GridLocale } from "./messages.js"
 import type TabulaGrid from "./TabulaGrid.vue"
-import type { GridTheme } from "./types.js"
+import type { FindSheet, FindWorkbook, GridTheme } from "./types.js"
 
 /**
  * Find and replace over a sheet, as a strip above it: what Ctrl+H opens in a spreadsheet. Text is
@@ -21,6 +22,9 @@ import type { GridTheme } from "./types.js"
  * to the next, Shift+Enter to the one before. A replacement is written as typing it would be, and
  * every cell of "Replace all" in one step: one Ctrl+Z takes it back. A column that cannot be typed
  * into, or a row a run has locked, is left as it is.
+ *
+ * Given the `workbook`, it looks in every sheet too: one not opened yet is opened for it, and going
+ * to a cell of another sheet opens that one's tab. "Replace all" there is one step in each sheet.
  */
 const props = defineProps({
 	/** The grid it works on: its template ref. */
@@ -29,6 +33,8 @@ const props = defineProps({
 	schema: { type: Object as PropType<ModuleSchema>, required: true },
 	/** The rows looked through, in their order: the grid's `view`. Left out, every row of the store. */
 	view: { type: Object as PropType<RowView>, default: undefined },
+	/** The sheets there are, to look in all of them. Left out, or with one sheet, only in this one. */
+	workbook: { type: Object as PropType<FindWorkbook>, default: undefined },
 	valueSettings: { type: Object as PropType<ValueSettings>, default: () => VALUE_SETTINGS.tr },
 	locale: { type: String as PropType<GridLocale>, default: "tr" },
 	theme: { type: String as PropType<GridTheme>, default: "light" }
@@ -48,7 +54,12 @@ const found = defineModel<{ readonly cells: readonly FoundCell[]; readonly curre
 	{ default: null }
 )
 
-type Scope = "selection" | "column" | "sheet"
+type Scope = "selection" | "column" | "sheet" | "workbook"
+
+/** A cell found, and the sheet it is in when every one was looked through. */
+interface Hit extends FoundCell {
+	readonly sheet?: string
+}
 
 const SEARCH_DELAY = 120
 
@@ -59,22 +70,35 @@ const scope = ref<Scope>("sheet")
 const matchCase = ref(false)
 const whole = ref(false)
 const index = ref(0)
-const cells = shallowRef<readonly FoundCell[]>([])
+const cells = shallowRef<readonly Hit[]>([])
+/** The sheet the strip looks in: another one drawn is another place to look. */
+let drawn: RowStore | null = null
+/** How many of the sheets have been looked through, while some are still being opened. */
+const reading = ref<{ readonly done: number; readonly total: number } | null>(null)
+let run = 0
 const note = ref<string | null>(null)
 /** The cells selected when the strip opened: where "In the selection" looks. */
 const selected = shallowRef<readonly FoundCell[]>([])
 /** The active cell's column when the strip opened: where "In the column" looks. */
 const column = ref<string | null>(null)
-const findInput = ref<HTMLInputElement | null>(null)
+const findInput = ref<InstanceType<typeof ClearableInput> | null>(null)
 let timer: ReturnType<typeof setTimeout> | null = null
 let stopStore: (() => void) | null = null
 
 const columnLabel = computed(() =>
 	column.value && props.schema.has(column.value) ? props.schema.field(column.value).label : null
 )
+const inWorkbook = computed(() => scope.value === "workbook")
+const manySheets = computed(() => (props.workbook?.sheets.length ?? 0) > 1)
 const countText = computed(() => {
 	if (query.value === "") {
 		return ""
+	}
+
+	if (reading.value) {
+		return (text.value.reading ?? "")
+			.replace("{done}", String(reading.value.done))
+			.replace("{total}", String(reading.value.total))
 	}
 
 	return cells.value.length === 0
@@ -97,8 +121,70 @@ function options() {
 	}
 }
 
+/** Every row and column of a sheet that is not the open one, in the order its user keeps them. */
+function cellsOf(sheet: FindSheet): FoundCell[] {
+	const { view } = sheet
+	const rows = Array.from({ length: view.size }, (_, at) => view.rowIdAt(at)).filter(
+		(id): id is string => id !== undefined
+	)
+
+	return findCells(sheet.store, sheet.schema, rows, sheet.schema.keys(), query.value, {
+		...options(),
+		settings: sheet.settings
+	})
+}
+
+/** Looks through the sheets in their order, opening those that are not open; a newer search ends it. */
+async function searchWorkbook(): Promise<void> {
+	const { workbook } = props
+	const mine = ++run
+	const kept = cells.value[index.value]
+
+	if (!workbook || query.value === "") {
+		cells.value = []
+		reading.value = null
+		publish()
+
+		return
+	}
+
+	const found: Hit[] = []
+	const total = workbook.sheets.length
+
+	for (const [at, { id }] of workbook.sheets.entries()) {
+		reading.value = { done: at, total }
+
+		const sheet = await workbook.sheet(id).catch(() => null)
+
+		if (mine !== run) {
+			return
+		}
+
+		if (sheet) {
+			found.push(...cellsOf(sheet).map(cell => ({ ...cell, sheet: id })))
+		}
+	}
+
+	reading.value = null
+	cells.value = found
+	index.value = Math.max(
+		0,
+		kept ? found.findIndex(hit => cellKey(hit) === cellKey(kept) && hit.sheet === kept.sheet) : 0
+	)
+	publish()
+}
+
 /** Looks again, now: after a change to what is looked for, or to the rows. */
 function search(): void {
+	if (inWorkbook.value) {
+		void searchWorkbook()
+
+		return
+	}
+
+	run++
+	reading.value = null
+
 	const store = toRaw(props.store)
 	const schema = toRaw(props.schema)
 	const view = toRaw(props.view)
@@ -144,8 +230,14 @@ function later(): void {
 }
 
 function publish(): void {
+	const here = props.workbook?.active
+	const shown = inWorkbook.value ? cells.value.filter(hit => hit.sheet === here) : cells.value
+	const current = cells.value[index.value] ?? null
+
 	found.value =
-		open.value && query.value !== "" ? { cells: cells.value, current: cells.value[index.value] ?? null } : null
+		open.value && query.value !== ""
+			? { cells: shown, current: current && inWorkbook.value && current.sheet !== here ? null : current }
+			: null
 }
 
 /** The next cell found, or the one before; round from the last to the first. */
@@ -164,10 +256,39 @@ function go(by: 1 | -1): void {
 function show(): void {
 	const cell = cells.value[index.value]
 
-	if (cell) {
+	if (cell?.sheet !== undefined && cell.sheet !== props.workbook?.active) {
+		// The cell is gone to once its sheet is the one drawn.
+		props.workbook?.open(cell.sheet)
+	} else if (cell) {
 		props.grid?.showCell(cell.rowId, cell.field)
 	}
 }
+
+watch(
+	() => [props.grid, props.store] as const,
+	async ([grid, store]) => {
+		if (!open.value || !grid || toRaw(store) === drawn) {
+			return
+		}
+
+		drawn = toRaw(store)
+		stopStore?.()
+		stopStore = toRaw(store).subscribe(() => later())
+
+		if (inWorkbook.value) {
+			await nextTick()
+			publish()
+			show()
+		} else {
+			// Another tab was opened by hand: the strip looks in what is in sight.
+			selected.value = []
+			column.value = null
+			scope.value = "sheet"
+			search()
+		}
+	},
+	{ flush: "post" }
+)
 
 function replace(list: readonly FoundCell[]): void {
 	const result = replaceCells(toRaw(props.store), toRaw(props.schema), list, query.value, replacement.value, {
@@ -175,26 +296,61 @@ function replace(list: readonly FoundCell[]): void {
 		editable: (rowId, field) => props.grid?.canEdit(rowId, field) ?? true
 	})
 
-	note.value =
-		result.skipped > 0
-			? `${(text.value.replaced ?? "").replace("{n}", String(result.replaced))} · ${(text.value.skipped ?? "").replace("{n}", String(result.skipped))}`
-			: (text.value.replaced ?? "").replace("{n}", String(result.replaced))
-	emit("replaced", result.replaced, result.skipped)
+	say(result.replaced, result.skipped)
 	search()
 }
 
+function say(replaced: number, skipped: number): void {
+	const done = (text.value.replaced ?? "").replace("{n}", String(replaced))
+
+	note.value = skipped > 0 ? `${done} · ${(text.value.skipped ?? "").replace("{n}", String(skipped))}` : done
+	emit("replaced", replaced, skipped)
+}
+
+/** In every sheet: one step to undo in each. */
+async function replaceWorkbook(list: readonly Hit[]): Promise<void> {
+	const { workbook } = props
+	let replaced = 0
+	let skipped = 0
+
+	for (const { id } of workbook?.sheets ?? []) {
+		const hits = list.filter(hit => hit.sheet === id)
+		const sheet = hits.length > 0 ? await workbook?.sheet(id).catch(() => null) : null
+
+		if (sheet) {
+			const result = replaceCells(sheet.store, sheet.schema, hits, query.value, replacement.value, {
+				...options(),
+				settings: sheet.settings
+			})
+
+			replaced += result.replaced
+			skipped += result.skipped
+		}
+	}
+
+	say(replaced, skipped)
+	await searchWorkbook()
+}
+
 /** Replaces the cell gone to, and goes to the next. */
-function replaceOne(): void {
+async function replaceOne(): Promise<void> {
 	const cell = cells.value[index.value]
 
-	if (cell) {
+	if (cell && inWorkbook.value) {
+		await replaceWorkbook([cell])
+		show()
+	} else if (cell) {
 		replace([cell])
 		show()
 	}
 }
 
 function replaceAll(): void {
-	replace(cells.value)
+	if (inWorkbook.value) {
+		void replaceWorkbook(cells.value)
+	} else {
+		replace(cells.value)
+	}
 }
 
 function close(): void {
@@ -215,7 +371,7 @@ function onFindKeydown(event: KeyboardEvent): void {
 function onReplaceKeydown(event: KeyboardEvent): void {
 	if (event.key === "Enter") {
 		event.preventDefault()
-		replaceOne()
+		void replaceOne()
 	} else if (event.key === "Escape") {
 		event.preventDefault()
 		close()
@@ -249,7 +405,8 @@ watch(
 		selected.value = props.grid?.selectedCells() ?? []
 		column.value = props.grid?.selectedFields()[0] ?? null
 		scope.value = selected.value.length > 1 ? "selection" : "sheet"
-		stopStore = toRaw(props.store).subscribe(() => later())
+		drawn = toRaw(props.store)
+		stopStore = drawn.subscribe(() => later())
 		search()
 		void nextTick(() => {
 			findInput.value?.focus()
@@ -272,11 +429,24 @@ onBeforeUnmount(() => {
 	<div v-if="open" class="tabula-find tabula-theme" :data-tabula-theme="theme" role="search" :aria-label="text.title">
 		<label class="tabula-find-field">
 			<span>{{ text.find }}</span>
-			<input ref="findInput" v-model="query" type="text" spellcheck="false" @keydown="onFindKeydown" />
+			<ClearableInput
+				ref="findInput"
+				v-model="query"
+				:locale="locale"
+				type="text"
+				spellcheck="false"
+				@keydown="onFindKeydown"
+			/>
 		</label>
 		<label class="tabula-find-field">
 			<span>{{ text.replace }}</span>
-			<input v-model="replacement" type="text" spellcheck="false" @keydown="onReplaceKeydown" />
+			<ClearableInput
+				v-model="replacement"
+				:locale="locale"
+				type="text"
+				spellcheck="false"
+				@keydown="onReplaceKeydown"
+			/>
 		</label>
 		<span class="tabula-find-scope" role="group" :aria-label="text.where">
 			<button
@@ -291,6 +461,9 @@ onBeforeUnmount(() => {
 				{{ columnLabel ? `${text.column}: ${columnLabel}` : text.column }}
 			</button>
 			<button type="button" :aria-pressed="scope === 'sheet'" @click="scope = 'sheet'">{{ text.sheet }}</button>
+			<button v-if="manySheets" type="button" :aria-pressed="inWorkbook" @click="scope = 'workbook'">
+				{{ text.workbook }}
+			</button>
 		</span>
 		<button
 			type="button"
@@ -403,8 +576,16 @@ onBeforeUnmount(() => {
 	box-shadow: 0 0 0 2px color-mix(in srgb, var(--tabula-accent) 20%, transparent);
 }
 
-.tabula-find-field input {
+.tabula-find-field .tabula-clearable {
 	width: 160px;
+}
+
+.tabula-find-field .tabula-clear {
+	right: -6px;
+}
+
+.tabula-find-field input {
+	width: 100%;
 	min-width: 0;
 	padding: 0;
 	border: 0;

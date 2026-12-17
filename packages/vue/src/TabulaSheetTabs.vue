@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, type PropType } from "vue"
+import { fixedOrigin } from "./fixed.js"
 import { TABS_TEXT, type GridLocale } from "./messages.js"
 import type { GridTheme, SheetAddOption, SheetTab } from "./types.js"
 
@@ -23,7 +24,9 @@ const props = defineProps({
 	 * Ways to add a sheet, such as from the server's rows or empty: + then opens a menu of them, and
 	 * `add` is emitted with the key chosen. Left empty, + emits `add` at once.
 	 */
-	addOptions: { type: Array as PropType<readonly SheetAddOption[]>, default: () => [] }
+	addOptions: { type: Array as PropType<readonly SheetAddOption[]>, default: () => [] },
+	/** The tabs are only opened: none added, renamed, moved or deleted, as when each is a file of the host's. */
+	fixed: { type: Boolean, default: false }
 })
 
 const emit = defineEmits<{
@@ -47,6 +50,8 @@ const draftName = ref("")
 const menu = ref<{ readonly id: string; readonly left: number; readonly top: number } | null>(null)
 /** The menu + opens when there are `addOptions`, placed above it. */
 const addMenu = ref<{ readonly left: number; readonly top: number } | null>(null)
+/** Where the menus' places count from, inside a dialog that holds fixed elements itself. */
+const origin = ref({ left: 0, top: 0 })
 const addButton = ref<HTMLButtonElement | null>(null)
 let stopMenu: (() => void) | null = null
 
@@ -59,7 +64,7 @@ function open(id: string): void {
 function startRename(id: string): void {
 	const tab = props.tabs.find(each => each.id === id)
 
-	if (props.disabled || !tab) {
+	if (props.disabled || props.fixed || !tab) {
 		return
 	}
 
@@ -132,7 +137,7 @@ function moveBy(id: string, by: -1 | 1): void {
 	const at = props.tabs.findIndex(tab => tab.id === id)
 	const to = at + by
 
-	if (!props.disabled && at >= 0 && to >= 0 && to < props.tabs.length) {
+	if (!props.disabled && !props.fixed && at >= 0 && to >= 0 && to < props.tabs.length) {
 		emit("move", id, to)
 		focusTab(id)
 	}
@@ -152,7 +157,7 @@ let stopDrag: (() => void) | null = null
 let dragged = false
 
 function onPointerDown(event: PointerEvent, id: string): void {
-	if (event.button !== 0 || props.disabled || renaming.value !== null || props.tabs.length < 2) {
+	if (event.button !== 0 || props.disabled || props.fixed || renaming.value !== null || props.tabs.length < 2) {
 		return
 	}
 
@@ -258,11 +263,12 @@ function onContextMenu(event: MouseEvent, id: string): void {
 
 /** The tab's menu, above the point: the tabs sit at the bottom of the page. */
 function openMenu(id: string, x: number, y: number): void {
-	if (props.disabled) {
+	if (props.disabled || props.fixed) {
 		return
 	}
 
 	closeMenu()
+	origin.value = fixedOrigin(list.value?.parentElement)
 	menu.value = { id, left: x, top: y }
 
 	const close = (down: MouseEvent): void => {
@@ -317,6 +323,7 @@ function onAdd(): void {
 	const button = addButton.value?.getBoundingClientRect()
 
 	closeMenu()
+	origin.value = fixedOrigin(list.value?.parentElement)
 	addMenu.value = { left: button?.left ?? 0, top: button?.top ?? 0 }
 
 	const close = (down: MouseEvent): void => {
@@ -477,6 +484,7 @@ function errorsText(count: number): string {
 			</div>
 		</div>
 		<button
+			v-if="!fixed"
 			ref="addButton"
 			type="button"
 			class="tabula-tabs-add"
@@ -494,7 +502,7 @@ function errorsText(count: number): string {
 			class="tabula-tabs-menu is-add"
 			role="menu"
 			:aria-label="text.add"
-			:style="{ left: `${addMenu.left}px`, top: `${addMenu.top}px` }"
+			:style="{ left: `${addMenu.left - origin.left}px`, top: `${addMenu.top - origin.top}px` }"
 			@keydown="onAddMenuKeydown"
 			@contextmenu.prevent
 		>
@@ -516,7 +524,7 @@ function errorsText(count: number): string {
 			class="tabula-tabs-menu"
 			role="menu"
 			:aria-label="text.menu"
-			:style="{ left: `${menu.left}px`, top: `${menu.top}px` }"
+			:style="{ left: `${menu.left - origin.left}px`, top: `${menu.top - origin.top}px` }"
 			@keydown="onMenuKeydown"
 			@contextmenu.prevent
 		>

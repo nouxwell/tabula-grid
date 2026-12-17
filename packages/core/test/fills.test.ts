@@ -156,6 +156,38 @@ describe("a lookup's fills", () => {
 		expect(store.get("row_1", "product")).toBeNull()
 	})
 
+	it("are written into rows not in the sheet yet where nobody types, unless the row says its own", async () => {
+		const open = ModuleSchema.from({
+			...input,
+			fields: input.fields.map(field => (field.key === "sku" ? { ...field, editable: true } : field))
+		})
+		const { resolver } = setup()
+		const typed = new LookupResolver({
+			schema: open,
+			store: new RowStore(),
+			adapters: {
+				search: async () => ({ items: [] }),
+				resolve: async ({ labels }) => ({ matches: labels.map(label => ({ label, items: [PRODUCTS[0]!] })) })
+			}
+		})
+
+		expect(
+			await resolver.matchRows([
+				{ values: { product: "Kupa" } },
+				{ values: { product: "Termos", currentPrice: "290.00" } },
+				{ values: { product: "Yok" } }
+			])
+		).toEqual([
+			{ values: { product: { id: 1, label: "Kupa" }, sku: "SKU-1", currentPrice: "120.50" } },
+			{ values: { product: { id: 2, label: "Termos" }, sku: "SKU-2", currentPrice: "290.00" } },
+			{ values: { product: "Yok" } }
+		])
+		// A column that can be typed into is the file's own, even when it says nothing.
+		expect(await typed.matchRows([{ values: { product: "Kupa" } }])).toEqual([
+			{ values: { product: { id: 1, label: "Kupa" }, currentPrice: "120.50" } }
+		])
+	})
+
 	it("make a header naming a field the lookup fills go to the lookup in an import", () => {
 		const table = [
 			["SKU", "Yeni fiyat"],

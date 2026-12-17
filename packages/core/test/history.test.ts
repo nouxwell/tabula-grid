@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest"
-import { RowStore, TabulaError, UndoHistory, type RowEntry, type RowId, type StoreChange } from "../src/index"
+import {
+	GROW_ORIGIN,
+	RowStore,
+	TabulaError,
+	UndoHistory,
+	type RowEntry,
+	type RowId,
+	type StoreChange
+} from "../src/index"
 
 function sequentialIds(): () => RowId {
 	let next = 0
@@ -339,6 +347,23 @@ describe("UndoHistory", () => {
 		store.setCell("row_1", "name", "A")
 
 		expect(history.canUndo).toBe(false)
+	})
+
+	it("takes back the row a sheet went on into with what was typed before it", () => {
+		const store = storeOf(1)
+		const history = new UndoHistory(store)
+
+		store.setCell("row_1", "name", "A")
+		store.transact(() => store.appendRows(1), { origin: GROW_ORIGIN })
+		expect(store.size).toBe(2)
+
+		history.undo()
+		expect(store.size).toBe(1)
+		expect(history.canUndo).toBe(false)
+
+		history.redo()
+		expect(store.size).toBe(2)
+		expect(store.get("row_1", "name")).toBe("A")
 	})
 
 	it("keeps a step it could not take when the store refused for another reason", () => {

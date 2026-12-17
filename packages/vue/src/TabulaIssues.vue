@@ -71,7 +71,8 @@ const emit = defineEmits<{
  * in the panel's head, and a button that emits `refresh-rows` while it is on; the host filters its
  * `RowView` by them. Left unbound, there is no switch.
  */
-const onlyIssueRows = defineModel<boolean>("onlyIssueRows")
+// The default says "unbound": without it Vue reads an absent boolean as false, and draws the switch.
+const onlyIssueRows = defineModel<boolean | undefined>("onlyIssueRows", { default: undefined })
 
 /** Whether the `sheet` variant's list is open. Bind it with `v-model:open` to open it from elsewhere. */
 const open = defineModel<boolean>("open", { default: false })

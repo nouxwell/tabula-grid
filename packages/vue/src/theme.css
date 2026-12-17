@@ -198,6 +198,33 @@
 	margin-top: calc(-1 * var(--tabula-scrollbar-size) - 2px);
 }
 
+/* In a lane of its own, in the middle of it. */
+.tabula-thumb.is-vertical.is-in-lane {
+	margin-left: calc(-0.5 * var(--tabula-scrollbar-size));
+}
+
+.tabula-thumb.is-horizontal.is-in-lane {
+	margin-top: calc(-0.5 * var(--tabula-scrollbar-size));
+}
+
+/* The strips beside a sheet its scroll bars are in, so that they cover no cell. */
+.tabula-lane {
+	position: absolute;
+	z-index: 3;
+	box-sizing: border-box;
+	background: var(--tabula-head-bg);
+	cursor: pointer;
+	touch-action: none;
+}
+
+.tabula-lane.is-vertical {
+	border-left: 1px solid var(--tabula-head-line);
+}
+
+.tabula-lane.is-horizontal {
+	border-top: 1px solid var(--tabula-head-line);
+}
+
 /* Easier to catch than to see. */
 .tabula-thumb::before {
 	position: absolute;

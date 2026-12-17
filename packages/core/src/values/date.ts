@@ -49,8 +49,10 @@ const compiled = new Map<string, CompiledPattern | null>()
 
 /**
  * A pattern in PHP's notation as a regular expression, or null when it uses a letter this reader
- * does not know. Every other character must match itself, a space matches any run of spaces, and a
- * backslash makes the next letter literal.
+ * does not know. A point does for a hyphen or a slash, as Excel writes dates in many languages:
+ * 01.12.2026 is the same day where the sheet writes 01/12/2026. Not the other way round: 05/03/2026
+ * may have the month first. Every other character must match itself, a space matches any run of
+ * spaces, and a backslash makes the next letter literal.
  */
 export function compilePattern(pattern: string): CompiledPattern | null {
 	if (compiled.has(pattern)) {
@@ -76,6 +78,8 @@ export function compilePattern(pattern: string): CompiledPattern | null {
 			// PHP's markers for "reset what the pattern leaves out", which is what happens here anyway.
 		} else if (char === " ") {
 			source += "[ \\t\\u00A0\\u202F]*"
+		} else if (char === "-" || char === "/") {
+			source += `[${char}.]`
 		} else if (/[A-Za-z]/.test(char)) {
 			break
 		} else {

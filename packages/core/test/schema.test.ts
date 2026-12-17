@@ -224,7 +224,7 @@ describe("ModuleSchema", () => {
 		expect(
 			problemsOf(withField(5, { key: "note", type: "string", rules: [{ rule: "pattern", value: "^A" }] }))
 		).toEqual([
-			'fields[5].rules[0].rule: "pattern" is not a rule; expected one of min, max, minLength, maxLength, unique'
+			'fields[5].rules[0].rule: "pattern" is not a rule; expected one of min, max, minLength, maxLength, maxDecimals, unique'
 		])
 	})
 

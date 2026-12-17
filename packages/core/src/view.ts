@@ -1,6 +1,6 @@
 import type { RowOutcome } from "./contract.js"
 import { Listeners } from "./listeners.js"
-import type { RowId, RowStore, StoreChange } from "./rows.js"
+import { LOAD_ORIGIN, type RowId, type RowStore, type StoreChange } from "./rows.js"
 import type { RowResults } from "./session.js"
 import type { IssueSet } from "./validation.js"
 
@@ -23,7 +23,7 @@ const DEFAULT_FILTER = "default"
  * put a row in the view does not take it out under the user's cursor, and changing a price does not
  * move its row; `refresh()` applies them again. Rows added meanwhile are shown, at their places in
  * the sheet's order, or after the others while a sort stands, so a paste lands where the user can
- * see it; rows removed go.
+ * see it; rows removed go. Rows the sheet was still loading are shown where the filters keep them.
  *
  * Positions on screen are positions in the view; a row's place in the sheet is the store's.
  */
@@ -202,11 +202,14 @@ export class RowView {
 
 		if (this.#ids) {
 			const shown = new Set(this.#ids)
+			const filters = change.origin === LOAD_ORIGIN ? [...this.#filters.values()] : []
 
 			for (const operation of change.operations) {
 				if (operation.kind === "insert") {
 					for (const row of operation.rows) {
-						shown.add(row.rowId)
+						if (filters.every(filter => filter(row.rowId))) {
+							shown.add(row.rowId)
+						}
 					}
 				}
 			}

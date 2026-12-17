@@ -160,8 +160,14 @@ export class Selection {
 		}
 	}
 
-	/** The grid changed size, such as after rows were deleted. Everything is kept inside it. */
-	resize(rowCount: number, colCount: number): void {
+	/**
+	 * The grid changed size, such as after rows were deleted. Everything is kept inside it. With
+	 * `follow`, for rows a sheet is still loading, several rows selected down to the last still reach
+	 * the last: a column selected by its header is the whole column, not the part that was there.
+	 */
+	resize(rowCount: number, colCount: number, options: { readonly follow?: boolean } = {}): void {
+		const last = this.#rowCount - 1
+
 		this.#rowCount = requireCount(rowCount, "rowCount")
 		this.#colCount = requireCount(colCount, "colCount")
 
@@ -177,8 +183,11 @@ export class Selection {
 		const active = this.#active ?? cell(0, 0)
 		const pivot = this.#pivot ?? active
 		const head = this.#head ?? active
+		const grown = options.follow === true && this.#rowCount - 1 > last && pivot.row !== head.row
+		const followed = (position: CellPosition): CellPosition =>
+			this.#clampCell(grown && position.row === last ? cell(Infinity, position.col) : position)
 
-		this.#commit(this.#clampCell(active), this.#clampCell(pivot), this.#clampCell(head))
+		this.#commit(this.#clampCell(active), followed(pivot), followed(head))
 	}
 
 	/** Called after each change of the selection. Returns the way to stop. */

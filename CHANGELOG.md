@@ -7,6 +7,129 @@ The three packages are versioned together.
 
 ## [Unreleased]
 
+A whole sheet in one component, and Excel files read and written in the browser. Found while trying
+the packages in a CRM's import screen.
+
+### Added
+
+- **`TabulaWorkspace`**: the tools, the formula bar, find and replace, the grid, its issues, tabs and
+  the status bar in one component, over the sheet **`createGridSheet`** makes from a schema and rows.
+  `openGridSheet` matches the rows' names to records first. The sheet keeps counts for a page to
+  show, among them the changed rows that have an error; `rowsToSend()` gives the rows changed, and
+  `snapshot()` what to make it again from.
+- **A sheet over records the backend has.** `readCellRows` reads rows given as their Excel cells would
+  hold them, as `readSheetFile` reads a file. `sheet.refresh(rows)` takes in what others changed
+  since: cells the user left alone get their new value, and those both changed are told apart as
+  clashes (`SheetChanges.refresh`, `CellClash`), found again until `settle`. `fixed-rows` on
+  `TabulaWorkspace` and `TabulaGrid` adds no rows, whether by a menu, a key or a paste.
+- **A long list opens with its first rows.** `sheet.load(rows)` puts the rest of a sheet's own rows under
+  the others as they come: none of them is a change, nor a step to undo (`SheetChanges.load`,
+  `LOAD_ORIGIN`), and typing goes on meanwhile. `arriving`, `{ done, total }`, on `TabulaWorkspace` and
+  `TabulaGrid` says how far they have come, and holds back what needs every row: sorting, filtering,
+  find, and whatever goes down to the last row, such as a column filled, cleared or copied. A column
+  selected meanwhile takes in the rows that come. With `failed` it offers to ask for the rest again,
+  which emits `resume`.
+- **Many rows at once.** The row after the last has a number and a "satır ekle" button beside its
+  words: 50 to begin with, at most 5,000 at a time, undone in one step. `addRows(n)` on the grid does
+  the same.
+- **`TabulaToolbar`**: undo, bold, italic, text and fill colours, alignment, decimals, percentages and
+  amounts and rounding over the cells selected, find, columns shown and pinned, zoom, a totals row,
+  and which rows are shown. It needs no other component library. Until now each application built its
+  own, as the example does.
+- **Excel files in the browser**: `readSheetFile` and `writeSheetFile` in the core, through the
+  application's own SheetJS, in the layout of nouxwell/tabula's templates. They work in a web worker.
+- **An arrow on the cells picked from a list**, options and lookups: a press opens the list, and a
+  lookup's shows its first records before anything is typed. Alt+Down opens a lookup's list too.
+- **Into a column's empty cells**: `fillBlanks()` and `columnBlanks()` on the grid, an item under
+  Doldur in its menu, and an offer in the workspace when a required column has more of them.
+- **`maxDecimals`**, a rule for number fields: more digits after the point than it says is an issue
+  (`max_decimals`), not a silent rounding on screen. `decimals` still only says how many are shown.
+  nouxwell/tabula does not write this rule yet.
+- **A list opened on a cell is a window of its own**: a box to search in with its own ×, a tick by what
+  the cell holds, the next records as it is scrolled (`offset` in a lookup's search), and a button
+  that empties the cell. The cell keeps its value until an entry is picked, and what was typed to
+  find one is never written. Few options show no box until something is typed. Typing straight into a
+  cell lists what fits under it, as before.
+- **`TabulaColumnFill`** fills a column from another, with one value, counting on, or with a formula,
+  into its empty cells, the rows shown or those selected, shown in place before it is written
+  (the grid's `preview`). `planColumnFill` in the core. A formula typed into one cell is offered to the
+  rest of its column in the workspace (the grid's `entered`).
+- **`TabulaChanges`**, the list of what changed with old and new values, each put back with a press;
+  "Eski değere dön" in the grid's right-click menu. `SheetChanges` gives `cells()`, `original()`,
+  `restore()`, and `accept()` for rows an import took while others wait.
+- **Only what changed is sent, and looked at once more before it is written.** `SheetChanges.patches(rowIds)`
+  gives the cells changed alone, each with what the user saw in it. `patchClashes` tells a backend which of
+  them someone else changed in between, right before it writes. A row sent whole, checked when the user
+  opened the review, wrote over both what others changed while they read and cells they never touched.
+- **The Excel file can carry the same.** With `patches`, `writeSheetFile` adds a hidden sheet, `SEEN_SHEET`,
+  of the cells changed and what the user saw in each: an importer that reads whole rows leaves the rest alone.
+- The blank rows `createGridSheet` starts a sheet with hold the schema's defaults, as rows added later do.
+- A date typed or pasted with points, as Excel writes it in many languages, is read where the sheet writes
+  hyphens or slashes.
+- **`TabulaClashes`**: which value stays, when someone else changed the cells the user did. The system's and
+  the user's stand side by side under the row's name, the one that stays marked; a press takes the other,
+  there and back, and either side is taken for all of them at once, for a thousand as for two. The changes
+  nobody else made are under a line at the end. It asks in the colour of a warning: nothing is lost.
+- **`TabulaChanges` moves rather than jumps.** Between all the lines and a column's, the mark
+  of the button pressed slides to the next, lines that come rise into place one after another, and
+  those that go fade while the rest close up; so does a line put back. Its box has a magnifier, widens while
+  it is typed in, and marks what it found in the lines. What puts them all back is a button of its own,
+  which slides in when there is something for it. Nothing moves for who asked for reduced motion.
+- However many columns changed, their buttons stay in one line: as many as there is room for, and the rest
+  under "+25 sütun", in a list that is searched. A long text is cut at three lines, whole in its tooltip.
+- **`TabulaFilters`**, the filters in use as a strip over the sheet, with how many rows they leave.
+- **What others find, on the sheet**: `SheetIssues.report()` puts an import's errors beside the sheet's
+  own, and `check` asks the backend about the values typed, many at a time (`CellChecks`).
+  `rowsToSend(all, clean)` leaves the rows with an error behind.
+- **Find and replace in every tab**, given the sheets (`TabulaFind`'s `workbook`, the workspace's
+  `sheet-of`).
+- **A × that clears every box to type in**: find, replace, the filter's, the tools'.
+- `sources` marks the columns picked from a list of the application's, in their headers.
+- The toolbar lists the keyboard's shortcuts (`help`), and can ask for the file (`download`).
+- `LookupResolver.matchRows`, and `match` asks for 200 names at a time.
+- `TabulaSheetTabs` takes `fixed`: tabs that are only opened, with no adding, renaming or moving.
+
+### Fixed
+
+- **A sheet's formulas are worked out in the ready-made workspace.** `createGridSheet` and `openGridSheet`
+  left the schema's formula columns empty unless the application made a `FormulaEngine` over the store
+  itself, and nothing said so. They do it now, in the rows opened, those that come later and as the user
+  types. `functions` and `sheets` are the engine's own options; `sheet.formulas` is the engine.
+- **A read-only column its record fills is filled when rows are opened too**, such as a department's code
+  in an Excel file: it came in empty, though typing or pasting the name filled it
+  (`LookupResolver.matchRows`). A value the row has, and a column that can be typed into, are left alone.
+- **A column worked out from others is no change of the user's**, whether it is sent or not
+  (`SheetChanges`), as its description says.
+- **A row nobody typed into shows nothing in a worked-out column**, where it showed a zero.
+- `readSheetFile` no longer lists read-only columns under `ignored` or `missing`.
+- **The menus open at the pointer inside a dialog with a `backdrop-filter` or a `transform`.** Such an
+  element holds fixed ones itself, and the right-click and tab menus stood off by the dialog's place.
+- **A column selected by its header stays where it is when typing starts.** The sheet went to the last
+  row, and what was typed into the first was out of sight.
+- **Delete leaves the sheet where it is.** With a column selected by its header it went to the last row.
+- **The notice of Ctrl+Enter goes once something else changes.** After Ctrl+Z its "Geri al" stayed, and
+  took back another step.
+- **A long list under a cell stays inside the grid**, and scrolls. When the sheet is scrolled it goes
+  with its cell, and closes once the cell is out of sight rather than hang over the page.
+- **`TabulaChanges` can be scrolled and searched.** Its list hid the browser's bar and drew none; it has
+  one now, beside the rows. The header stands over the list instead of sticking inside it. A box finds
+  a change by the row's name, `detail-field`, the column or either value, and what it finds is put
+  back at once.
+- **The sheet's scroll bars cover no cell.** They were drawn over the last row and column in sight;
+  they are in strips of their own now, on the sides that scroll. Pressed beside its thumb, a strip
+  turns a page.
+- **Tab goes on to the row below from the last column**, and Shift+Tab back, where it left the grid.
+  It leaves at the sheet's last cell. With `new-row`, Enter and Tab go on from a last row with
+  something in it into a new one (`GROW_ORIGIN`), undone together with what was typed.
+- **Selecting past the edge scrolls the sheet.** A drag stopped at the last row in sight. It goes on
+  down, up, sideways or both at once while the pointer is at the sheet's edge or past it, the faster
+  the further out: cells, row numbers, column headers and the fill handle alike. The wheel turned
+  while the button is held selects on as well.
+- **The help by a formula being typed moves with its cell** when the sheet is scrolled, and no longer
+  flashes in the wrong place as it opens.
+- **A paste shows where it began.** A wide block took the sheet to its far right end.
+- **`TabulaIssues` draws its "only rows with issues" switch only when it is bound**, as it said.
+
 ## [0.9.1] — 2026-11-25
 
 The toolbar shows the marks of the cells selected. The packages add; nothing that worked changes.

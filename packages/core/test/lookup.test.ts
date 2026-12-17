@@ -257,4 +257,12 @@ describe("LookupResolver", () => {
 		await expect(searching).rejects.toMatchObject({ name: "AbortError" })
 		await expect(resolver.search("quantity", "1")).rejects.toBeInstanceOf(TabulaError)
 	})
+
+	it("asks for the next records of a long list, past those it has", async () => {
+		const { resolver, searches } = setup()
+
+		await resolver.search("product", "term", undefined, 20, 20)
+		await resolver.search("product", "term", undefined, 20, 20)
+		expect(searches).toEqual([{ lookup: "product", field: "product", query: "term", limit: 20, offset: 20 }])
+	})
 })

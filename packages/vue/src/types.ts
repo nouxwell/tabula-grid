@@ -1,4 +1,13 @@
-import type { CellSummary, FieldSchema, FormulaPart, RowId } from "@nouxwell/tabula-core"
+import type {
+	CellSummary,
+	FieldSchema,
+	FormulaPart,
+	ModuleSchema,
+	RowId,
+	RowStore,
+	RowView,
+	ValueSettings
+} from "@nouxwell/tabula-core"
 
 /**
  * The colours the grid draws with. `auto` follows the viewer's system setting; an application with
@@ -60,6 +69,17 @@ export interface SheetAddOption {
 }
 
 /** An item the host adds to the menu a right click opens on a cell or a row's number. */
+/** How far the rest of a sheet's rows has come: `arriving` on `TabulaWorkspace` and `TabulaGrid`. */
+export interface ArrivingRows {
+	/** Rows here already. */
+	readonly done: number
+	readonly total: number
+	/** They stopped coming, such as when the network went: what is here stays, and the rest can be asked for again. */
+	readonly failed?: boolean
+	/** The rows are all here from before, such as a draft's: what comes is how the backend holds them now. */
+	readonly refreshing?: boolean
+}
+
 export interface GridMenuItem {
 	/** What `menu` is emitted with when it is chosen. */
 	readonly key: string
@@ -87,3 +107,50 @@ export interface SelectedCells extends CellSummary {
 	/** The first numeric column in the selection: the sum and average are written as it writes a number. */
 	readonly field: FieldSchema | null
 }
+
+/** A sheet as `TabulaFind` looks through it; a `GridSheet` is one. */
+export interface FindSheet {
+	readonly store: RowStore
+	readonly schema: ModuleSchema
+	readonly view: RowView
+	readonly settings: ValueSettings
+}
+
+/** The sheets a find in all of them looks through (`TabulaFind`'s `workbook`). */
+export interface FindWorkbook {
+	/** The sheet drawn now. */
+	readonly active: string
+	readonly sheets: readonly { readonly id: string }[]
+	/** A sheet by its id, opened first when it is not; null when it cannot be. */
+	sheet(id: string): Promise<FindSheet | null>
+	/** Draws a sheet: the application opens its tab. */
+	open(id: string): void
+}
+
+/** Where a column's values are picked from (`TabulaGrid`'s `sources`), such as a chart of accounts. */
+export interface ColumnSource {
+	readonly label: string
+	/** How many records there are, when the application knows. */
+	readonly count?: number
+}
+
+/** The key of a cell in `TabulaGrid`'s `preview`. */
+export function previewKey(rowId: RowId, field: string): string {
+	return `${rowId}|${field}`
+}
+
+/** A group of `TabulaToolbar`'s tools. */
+export type ToolName =
+	| "history"
+	| "marks"
+	| "align"
+	| "decimals"
+	| "bulk"
+	| "find"
+	| "columns"
+	| "view"
+	| "rows"
+	/** The keyboard's shortcuts, listed. */
+	| "help"
+	/** A button that emits `download`: the application writes the file. Not among the default ones. */
+	| "download"

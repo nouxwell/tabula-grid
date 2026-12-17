@@ -83,3 +83,8 @@ function compareMagnitude(a: string, b: string): -1 | 0 | 1 {
 
 	return paddedA < paddedB ? -1 : 1
 }
+
+/** Digits after the point that mean something: 1 for "12.50", none for "12" or for what is not a number. */
+export function decimalPlaces(text: string): number {
+	return normalizeDecimal(text)?.split(".")[1]?.length ?? 0
+}

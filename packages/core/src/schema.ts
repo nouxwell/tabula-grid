@@ -1,6 +1,6 @@
 import { checkToJson, readChecks, type CheckInput, type RowCheck } from "./checks.js"
 import { readStyleRules, styleRuleToJson, type StyleRule, type StyleRuleInput } from "./styles.js"
-import { compareDecimal, normalizeDecimal } from "./decimal.js"
+import { compareDecimal, decimalPlaces, normalizeDecimal } from "./decimal.js"
 import { SchemaError, TabulaError, type SchemaProblem } from "./errors.js"
 import { formulaFields, parseFormula } from "./formula/parse.js"
 import type { CellValue } from "./value.js"
@@ -44,7 +44,7 @@ export type Customization = (typeof CUSTOMIZATIONS)[number]
 /** A limit on a field's value. `min` and `max` are decimal text, so they mean exactly what they say. */
 export type FieldRule =
 	| { readonly rule: "min" | "max"; readonly value: string }
-	| { readonly rule: "minLength" | "maxLength"; readonly value: number }
+	| { readonly rule: "minLength" | "maxLength" | "maxDecimals"; readonly value: number }
 	| { readonly rule: "unique" }
 
 export interface FieldOption {
@@ -147,7 +147,7 @@ export type FieldSchema =
 /** A rule as it is written in the JSON. */
 export type RuleInput =
 	| { rule: "min" | "max"; value: string | number }
-	| { rule: "minLength" | "maxLength"; value: number }
+	| { rule: "minLength" | "maxLength" | "maxDecimals"; value: number }
 	| { rule: "unique" }
 
 export interface OptionInput {
@@ -242,7 +242,7 @@ const TYPE_PROPERTIES: Readonly<Record<FieldType, readonly string[]>> = {
 
 const TYPED_PROPERTIES: ReadonlySet<string> = new Set(Object.values(TYPE_PROPERTIES).flat())
 const NUMERIC_TYPES: ReadonlySet<FieldType> = new Set(["integer", "decimal", "money", "quantity", "percent"])
-const RULE_KINDS = ["min", "max", "minLength", "maxLength", "unique"] as const
+const RULE_KINDS = ["min", "max", "minLength", "maxLength", "maxDecimals", "unique"] as const
 
 type RuleKind = (typeof RULE_KINDS)[number]
 type Json = Record<string, unknown>
@@ -858,6 +858,10 @@ function brokenRule(field: FieldSchema, value: CellValue): string | null {
 				return `${rule.rule} ${rule.value}`
 			}
 		}
+
+		if (rule.rule === "maxDecimals" && typeof value === "string" && decimalPlaces(value) > rule.value) {
+			return `${rule.rule} ${rule.value}`
+		}
 	}
 
 	return null
@@ -1165,6 +1169,19 @@ function readRule(raw: unknown, path: string, type: FieldType | null, problems: 
 			}
 
 			return Object.freeze({ rule, value })
+		case "maxDecimals":
+			if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+				problems.add(
+					at(path, "value"),
+					value === undefined
+						? "is required"
+						: `must be a whole number of digits, 0 or more; got ${describe(value)}`
+				)
+
+				return null
+			}
+
+			return Object.freeze({ rule, value })
 		case "unique":
 			return Object.freeze({ rule })
 	}
@@ -1174,6 +1191,7 @@ function ruleApplies(rule: RuleKind, type: FieldType): boolean {
 	switch (rule) {
 		case "min":
 		case "max":
+		case "maxDecimals":
 			return NUMERIC_TYPES.has(type)
 		case "minLength":
 		case "maxLength":

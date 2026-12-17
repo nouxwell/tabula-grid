@@ -76,6 +76,12 @@ export interface RowStoreOptions {
 type MutableRow = Record<string, CellValue>
 
 /**
+ * The origin of the change that puts more of a sheet's own rows in, such as the rest of a long list
+ * opened with its first page: what the sheet was loaded with, not something the user did.
+ */
+export const LOAD_ORIGIN = "load"
+
+/**
  * The rows of one sheet, each under an id of its own.
  *
  * Plain data, kept out of any framework's reactivity: a view learns about changes by subscribing,

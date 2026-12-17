@@ -251,18 +251,42 @@ describe("TabulaGrid", () => {
 			})
 		})
 
-		it("lets Tab out of the grid at the last column", async () => {
+		it("goes on with Tab from the last column to the row below, and back with Shift", async () => {
 			await withPage(20, async page => {
+				const last = COLUMNS.length - 1
+
 				await cell(page, 0, 7).click()
+				await press(page, "End")
+				await expect(selected(page)).resolves.toMatchObject({ active: { row: 0, col: last } })
+
 				await press(page, "Tab")
+				await expect(selected(page)).resolves.toMatchObject({ active: { row: 1, col: 0 } })
+				// The sheet is back at its first column.
+				await expect
+					.poll(() => page.locator(".tabula-grid-scroller").evaluate(element => element.scrollLeft))
+					.toBe(0)
 
-				await expect(selected(page)).resolves.toMatchObject({ active: { row: 0, col: 8 } })
+				await press(page, "Shift+Tab")
+				await expect(selected(page)).resolves.toMatchObject({ active: { row: 0, col: last } })
+			})
+		})
 
+		it("lets Tab out of the grid at its last cell, and Shift+Tab at its first", async () => {
+			const inside = (page: Page) => page.evaluate(() => document.activeElement?.closest(".tabula-grid") !== null)
+
+			await withPage(20, async page => {
+				await cell(page, 0, 0).click()
+				await press(page, "Control+End")
+				await expect.poll(() => inside(page)).toBe(true)
 				await press(page, "Tab")
+				await expect.poll(() => inside(page)).toBe(false)
 
-				await expect(
-					page.evaluate(() => document.activeElement?.classList.contains("tabula-grid"))
-				).resolves.toBe(false)
+				await cell(page, 19, 8).click()
+				await press(page, "Control+Home")
+				await press(page, "Shift+Tab")
+				await expect.poll(() => inside(page)).toBe(false)
+				// It added nothing on its way out.
+				await expect(page.evaluate(() => window.__playground!.store.size)).resolves.toBe(20)
 			})
 		})
 	})
@@ -824,6 +848,215 @@ describe("TabulaGrid", () => {
 		})
 	})
 
+	describe("dragging past the edge of what is in sight", () => {
+		const scrolled = (page: Page) =>
+			page.locator(".tabula-grid-scroller").evaluate(element => ({ x: element.scrollLeft, y: element.scrollTop }))
+		const scrollTo = (page: Page, left: number, top: number) =>
+			page.locator(".tabula-grid-scroller").evaluate((element, to) => element.scrollTo(to), { left, top })
+
+		/** The sheet on screen, its header and its row numbers left out. */
+		async function sheet(page: Page) {
+			const all = (await page.locator(".tabula-grid-scroller").boundingBox())!
+			const head = (await page.locator(".tabula-grid-head").boundingBox())!
+			const gutter = (await page.locator(".tabula-grid-gutter").boundingBox())!
+
+			return {
+				left: gutter.x + gutter.width,
+				right: all.x + all.width,
+				top: head.y + head.height,
+				bottom: all.y + all.height
+			}
+		}
+
+		async function middle(locator: Locator): Promise<{ x: number; y: number }> {
+			const box = (await locator.boundingBox())!
+
+			return { x: box.x + box.width / 2, y: box.y + box.height / 2 }
+		}
+
+		async function pressOn(page: Page, locator: Locator): Promise<{ x: number; y: number }> {
+			const from = await middle(locator)
+
+			await page.mouse.move(from.x, from.y)
+			await page.mouse.down()
+
+			return from
+		}
+
+		it("goes on down while the pointer is held still under the sheet, and stops when it is let go", async () => {
+			await withPage(400, async page => {
+				const edge = await sheet(page)
+				const from = await pressOn(page, cell(page, 3, 1))
+
+				await page.mouse.move(from.x, edge.bottom + 30, { steps: 4 })
+				await expect.poll(async () => (await scrolled(page)).y).toBeGreaterThan(600)
+				expect((await scrolled(page)).x).toBe(0)
+
+				// The last row in sight is the selection's, as it goes.
+				const { range } = await selected(page)
+
+				expect(range).toMatchObject({ top: 3, left: 1, right: 1 })
+				expect(range!.bottom).toBeGreaterThan(20)
+
+				await page.mouse.up()
+
+				const at = (await scrolled(page)).y
+				const then = (await selected(page)).range
+
+				await page.waitForTimeout(200)
+				expect((await scrolled(page)).y).toBe(at)
+				expect((await selected(page)).range).toEqual(then)
+			})
+		})
+
+		it("comes to the last row and no further, and goes back up past where it started", async () => {
+			await withPage(60, async page => {
+				await scrollTo(page, 0, 400)
+
+				const edge = await sheet(page)
+
+				await expect.poll(() => cell(page, 25, 1).count()).toBe(1)
+
+				const from = await pressOn(page, cell(page, 25, 1))
+
+				await page.mouse.move(from.x, edge.bottom + 120, { steps: 4 })
+				await expect
+					.poll(async () => (await selected(page)).range, { timeout: 5000 })
+					.toMatchObject({ top: 25, bottom: 59 })
+				await page.mouse.move(from.x, edge.top - 60, { steps: 6 })
+				await expect.poll(async () => (await scrolled(page)).y, { timeout: 5000 }).toBe(0)
+				await expect
+					.poll(async () => (await selected(page)).range)
+					.toEqual({ top: 0, left: 1, bottom: 25, right: 1 })
+				await page.mouse.up()
+			})
+		})
+
+		it("goes sideways, and both ways at once from a corner, there and back", async () => {
+			await withPage(400, async page => {
+				const edge = await sheet(page)
+				const from = await pressOn(page, cell(page, 5, 1))
+
+				// Right only: the rows stay.
+				await page.mouse.move(edge.right + 20, from.y, { steps: 5 })
+				await expect.poll(async () => (await selected(page)).range).toMatchObject({ right: COLUMNS.length - 1 })
+				expect((await scrolled(page)).x).toBeGreaterThan(0)
+				expect((await scrolled(page)).y).toBe(0)
+
+				// Back to the left.
+				await page.mouse.move(edge.left - 30, from.y, { steps: 5 })
+				await expect.poll(() => scrolled(page)).toEqual({ x: 0, y: 0 })
+				await expect
+					.poll(async () => (await selected(page)).range)
+					.toMatchObject({ top: 5, bottom: 5, left: 0 })
+
+				// Down and to the right together.
+				await page.mouse.move(edge.right + 20, edge.bottom + 20, { steps: 5 })
+				await expect.poll(async () => (await scrolled(page)).y).toBeGreaterThan(300)
+				expect((await scrolled(page)).x).toBeGreaterThan(0)
+				await expect.poll(async () => (await selected(page)).range).toMatchObject({ top: 5, left: 1 })
+
+				// Up and to the left together.
+				await page.mouse.move(edge.left - 30, edge.top - 60, { steps: 5 })
+				await expect.poll(() => scrolled(page)).toEqual({ x: 0, y: 0 })
+				await expect
+					.poll(async () => (await selected(page)).range)
+					.toEqual({ top: 0, left: 0, bottom: 5, right: 1 })
+				await page.mouse.up()
+			})
+		})
+
+		it("goes faster the further out the pointer is", async () => {
+			await withPage(2000, async page => {
+				const edge = await sheet(page)
+				const far = async (out: number): Promise<number> => {
+					await scrollTo(page, 0, 0)
+					await expect.poll(() => cell(page, 3, 1).count()).toBe(1)
+
+					const from = await pressOn(page, cell(page, 3, 1))
+
+					await page.mouse.move(from.x, edge.bottom + out, { steps: 3 })
+					await page.waitForTimeout(500)
+
+					const { y } = await scrolled(page)
+
+					await page.mouse.up()
+
+					return y
+				}
+				const near = await far(-12)
+
+				expect(near).toBeGreaterThan(0)
+				expect(await far(60)).toBeGreaterThan(near * 2)
+			})
+		})
+
+		it("does not move for a press near the edge that stays where it is", async () => {
+			await withPage(400, async page => {
+				const edge = await sheet(page)
+				// Above the scroll bar, which takes a press of its own.
+				const at = { x: (await middle(cell(page, 0, 1))).x, y: edge.bottom - 18 }
+
+				await page.mouse.move(at.x, at.y)
+				await page.mouse.down()
+				await page.mouse.move(at.x + 3, at.y + 2, { steps: 3 })
+				await page.waitForTimeout(200)
+				expect(await scrolled(page)).toEqual({ x: 0, y: 0 })
+				await page.mouse.up()
+			})
+		})
+
+		it("selects what the wheel brings under the pointer while the button is held", async () => {
+			await withPage(400, async page => {
+				await pressOn(page, cell(page, 3, 1))
+				await page.mouse.wheel(0, 600)
+				await expect.poll(async () => (await selected(page)).range!.bottom).toBeGreaterThan(15)
+				await page.mouse.up()
+			})
+		})
+
+		it("does so for rows by their numbers, columns by their headers, and the fill handle", async () => {
+			await withPage(400, async page => {
+				const edge = await sheet(page)
+				const number = await pressOn(page, page.locator(".tabula-grid-gutter .tabula-grid-rh").nth(2))
+
+				await page.mouse.move(number.x, edge.bottom + 30, { steps: 4 })
+				await expect.poll(async () => (await selected(page)).range!.bottom).toBeGreaterThan(40)
+				expect((await scrolled(page)).x).toBe(0)
+				await page.mouse.up()
+				await scrollTo(page, 0, 0)
+
+				const head = (await header(page, 1).boundingBox())!
+
+				await page.mouse.move(head.x + 20, head.y + 10)
+				await page.mouse.down()
+				await page.mouse.move(edge.right + 20, head.y + 10, { steps: 5 })
+				await expect
+					.poll(async () => (await selected(page)).range)
+					.toMatchObject({
+						left: 1,
+						right: COLUMNS.length - 1
+					})
+				expect((await scrolled(page)).y).toBe(0)
+				await page.mouse.up()
+				await scrollTo(page, 0, 0)
+
+				// Filled to a row that was not in sight when the drag began.
+				await cell(page, 0, 3).click()
+				await page.keyboard.type("77")
+				await press(page, "Enter")
+				await cell(page, 0, 3).click()
+
+				const handle = await pressOn(page, page.locator(".tabula-grid-fill"))
+
+				await page.mouse.move(handle.x, edge.bottom + 30, { steps: 4 })
+				await expect.poll(async () => (await scrolled(page)).y, { timeout: 5000 }).toBeGreaterThan(900)
+				await page.mouse.up()
+				await expect.poll(() => valueAt(page, 40, "newPrice")).toBe("77")
+			})
+		})
+	})
+
 	describe("selecting from the edges", () => {
 		it("selects a column from its header, a row from its number and everything from the corner", async () => {
 			await withPage(20, async page => {
@@ -879,6 +1112,7 @@ describe("TabulaGrid", () => {
 					"Kopyala\nCtrl+C",
 					"Yapıştır\nCtrl+V",
 					"İçeriği temizle\nDelete",
+					"Eski değere dön",
 					"Doldur",
 					"Satırlar",
 					"Yuvarla",
@@ -1045,9 +1279,149 @@ describe("TabulaGrid", () => {
 					await press(page, "Enter")
 					await expect.poll(() => valueAt(page, 3, "newPrice")).toBe("250")
 
-					// The typing, then the row, each a step to take back.
-					await press(page, "Control+z", 2)
+					// Enter went on into a row under it, which goes with the typing: one step. The row is another.
+					await expect.poll(() => page.evaluate(() => window.__playground!.store.size)).toBe(5)
+					await press(page, "Control+z")
+					await expect.poll(() => page.evaluate(() => window.__playground!.store.size)).toBe(4)
+					await expect(valueAt(page, 3, "newPrice")).resolves.toBeNull()
+					await press(page, "Control+z")
 					await expect.poll(() => page.evaluate(() => window.__playground!.store.size)).toBe(3)
+				},
+				"&entry=1"
+			)
+		})
+
+		it("adds as many rows as asked for, goes to the first, and takes them back in one step", async () => {
+			await withPage(
+				30,
+				async page => {
+					const size = () => page.evaluate(() => window.__playground!.store.size)
+					const count = page.locator(".tabula-grid-add-count")
+					const add = page.locator(".tabula-grid-add-button")
+
+					const strip = async (): Promise<number> => {
+						const area = (await page.locator(".tabula-grid-scroller").boundingBox())!
+						const box = (await page.locator(".tabula-grid-new-row").boundingBox())!
+
+						return Math.round(area.y + area.height - box.y - box.height)
+					}
+
+					// With the last row comes the strip that adds more, and stays as typing adds rows.
+					await cell(page, 0, 0).click()
+					await press(page, "Control+End")
+					await expect.poll(strip).toBe(0)
+					await page.evaluate(() => window.__playground!.selection.moveTo(29, 3))
+					await page.keyboard.type("5")
+					await press(page, "Enter")
+					await expect.poll(size).toBe(31)
+					await expect.poll(strip).toBe(0)
+					await press(page, "Control+z")
+					await expect.poll(size).toBe(30)
+
+					await press(page, "Control+End")
+					await expect(count.inputValue()).resolves.toBe("50")
+					await add.click()
+					await expect.poll(size).toBe(80)
+
+					// The first new row's first cell that can be typed into, with rows under it in sight.
+					const { active, range } = await selected(page)
+
+					expect(active!.row).toBe(30)
+					expect(range).toMatchObject({ top: 30, bottom: 30 })
+					await expect.poll(() => cell(page, 35, 1).isVisible()).toBe(true)
+
+					await press(page, "Control+z")
+					await expect.poll(size).toBe(30)
+
+					// A number of one's own, with Enter; what is typed there is not typed into the sheet.
+					await press(page, "Control+End")
+					await count.click()
+					await page.keyboard.type("120")
+					await expect(size()).resolves.toBe(30)
+					await press(page, "Enter")
+					await expect.poll(size).toBe(150)
+					await expect(selected(page)).resolves.toMatchObject({ active: { row: 30 } })
+
+					// The keyboard is the sheet's again.
+					await page.evaluate(() => window.__playground!.selection.moveTo(30, 3))
+					await page.keyboard.type("77")
+					await press(page, "Enter")
+					await expect.poll(() => valueAt(page, 30, "newPrice")).toBe("77")
+
+					// Nothing asked for is one row, and no slip of the keys makes more than 5,000.
+					await press(page, "Control+End")
+					await count.fill("")
+					await add.click()
+					await expect.poll(size).toBe(151)
+					await press(page, "Control+End")
+					await count.fill("99999")
+					await add.click()
+					await expect.poll(size).toBe(5151)
+					await press(page, "Control+End")
+					await expect(count.inputValue()).resolves.toBe("5000")
+				},
+				"&entry=1"
+			)
+		})
+
+		it("keeps the count's own keys and clipboard out of the sheet", async () => {
+			await withPage(
+				5,
+				async page => {
+					const count = page.locator(".tabula-grid-add-count")
+
+					await cell(page, 0, 3).click()
+
+					const before = await valueAt(page, 0, "newPrice")
+
+					await clipboard(page, "25")
+					await count.click()
+					await press(page, "Control+a")
+					await press(page, "Control+v")
+					await expect(count.inputValue()).resolves.toBe("25")
+					await press(page, "Delete")
+					await press(page, "ArrowDown")
+					await expect(valueAt(page, 0, "newPrice")).resolves.toBe(before)
+					await expect(page.evaluate(() => window.__playground!.store.size)).resolves.toBe(5)
+					await expect(selected(page)).resolves.toMatchObject({ active: { row: 0, col: 3 } })
+				},
+				"&entry=1"
+			)
+		})
+
+		it("goes on into a new row with Enter and Tab once the last has something in it", async () => {
+			await withPage(
+				3,
+				async page => {
+					const size = () => page.evaluate(() => window.__playground!.store.size)
+
+					await cell(page, 2, 3).click()
+					await page.keyboard.type("10")
+					await press(page, "Enter")
+					await expect.poll(size).toBe(4)
+					await expect(selected(page)).resolves.toMatchObject({ active: { row: 3, col: 3 } })
+
+					// Blank still: Enter stays on it, however long it is held.
+					await press(page, "Enter", 3)
+					await expect(size()).resolves.toBe(4)
+
+					await page.keyboard.type("20")
+					await press(page, "Enter")
+					await page.keyboard.type("30")
+					await press(page, "Enter")
+					await expect.poll(size).toBe(6)
+					await expect(valueAt(page, 4, "newPrice")).resolves.toBe("30")
+
+					// And Tab, from the end of a row with something in it.
+					await press(page, "ArrowUp")
+					await press(page, "End")
+					await page.evaluate(() =>
+						window.__playground!.store.removeRows([window.__playground!.store.rowIdAt(5)!])
+					)
+					await expect.poll(size).toBe(5)
+					await press(page, "Tab")
+					await expect.poll(size).toBe(6)
+					await expect(selected(page)).resolves.toMatchObject({ active: { row: 5, col: 0 } })
 				},
 				"&entry=1"
 			)
@@ -1887,11 +2261,8 @@ describe("TabulaGrid", () => {
 			await withPage(
 				3,
 				async page => {
-					const ghost = page.locator(".tabula-grid-new-row")
-					const row = await ghost.boundingBox()
-					const first = await header(page, 0).boundingBox()
-
-					await ghost.click({ position: { x: first!.x + 20 - row!.x, y: 8 } })
+					// The + in the row numbers' column: the row's first cell.
+					await page.locator(".tabula-grid-rh.is-new").click()
 					await expect.poll(() => page.evaluate(() => window.__playground!.store.size)).toBe(4)
 					await page.keyboard.type("000005")
 					await expect.poll(() => options(page).count()).toBe(1)
@@ -3226,6 +3597,65 @@ describe("scroll bars", () => {
 		})
 	})
 
+	it("keeps the sheet's bars off its cells, in strips of their own that turn a page", async () => {
+		await withPage(400, async page => {
+			const scroller = page.locator(".tabula-grid-scroller")
+			const right = page.locator(".tabula-grid > .tabula-lane.is-vertical")
+			const bottom = page.locator(".tabula-grid > .tabula-lane.is-horizontal")
+
+			await expect.poll(() => right.count()).toBe(1)
+			await expect(bottom.count()).resolves.toBe(1)
+
+			const area = (await scroller.boundingBox())!
+			const down = (await page.locator(".tabula-grid > .tabula-thumb.is-vertical").boundingBox())!
+			const across = (await page.locator(".tabula-grid > .tabula-thumb.is-horizontal").boundingBox())!
+
+			// Past the cells, and inside the grid.
+			expect(down.x).toBeGreaterThanOrEqual(area.x + area.width)
+			expect(across.y).toBeGreaterThanOrEqual(area.y + area.height)
+
+			const grid = (await page.locator(".tabula-grid").boundingBox())!
+
+			expect(down.x + down.width).toBeLessThan(grid.x + grid.width)
+
+			// At the end of the sheet its last column's edge is the strip's.
+			await scroller.evaluate(element => element.scrollTo(element.scrollWidth, element.scrollHeight))
+
+			const last = cell(page, 399, COLUMNS.length - 1)
+
+			await expect.poll(() => last.count()).toBe(1)
+
+			const end = (await last.boundingBox())!
+
+			expect(Math.abs(end.x + end.width - (area.x + area.width))).toBeLessThanOrEqual(1)
+			await scroller.evaluate(element => element.scrollTo(0, 0))
+
+			// Pressed under the thumb, the strip turns a page down; over it, the wheel scrolls the sheet.
+			const strip = (await right.boundingBox())!
+
+			await cell(page, 2, 1).click()
+			await page.mouse.click(strip.x + 6, strip.y + strip.height * 0.8)
+			await expect.poll(() => scroller.evaluate(element => element.scrollTop)).toBeGreaterThan(area.height / 2)
+			await expect(selected(page)).resolves.toMatchObject({ active: { row: 2, col: 1 } })
+			await page.waitForTimeout(500)
+
+			const at = await scroller.evaluate(element => element.scrollTop)
+
+			await page.mouse.wheel(0, 300)
+			await expect.poll(() => scroller.evaluate(element => element.scrollTop)).toBeGreaterThan(at + 200)
+		})
+	})
+
+	it("keeps no strip for a side that does not scroll", async () => {
+		await withPage(3, async page => {
+			await expect.poll(() => page.locator(".tabula-grid > .tabula-lane.is-horizontal").count()).toBe(1)
+			await expect(page.locator(".tabula-grid > .tabula-lane.is-vertical").count()).resolves.toBe(0)
+			await expect(
+				page.locator(".tabula-grid-scroller").evaluate(element => (element as HTMLElement).style.marginRight)
+			).resolves.toBe("0px")
+		})
+	})
+
 	it("draws one over the issue list when it is longer than the panel", async () => {
 		await withPage(60, async page => {
 			await page.evaluate(() => {
@@ -3336,8 +3766,8 @@ describe("a multi-select cell", () => {
 				await press(page, "Alt+ArrowDown")
 				await options(page).filter({ hasText: "Pazar yeri" }).click()
 				await expect(picked(page)).resolves.toEqual(["Mağaza", "Web", "Pazar yeri"])
-				// Into the column beside, which is in view as this one is.
-				await cell(page, 5, col - 1).click()
+				// Into the column beside, which is in view as this one is, clear of the list.
+				await cell(page, 14, col - 1).click()
 
 				await expect.poll(() => valueAt(page, 2, "channels")).toEqual(["store", "web", "market"])
 			},

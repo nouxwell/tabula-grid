@@ -33,6 +33,10 @@ They are installed into any application, so they bring nothing of their own tast
   carries words only as `--tabula-accent-text`); 44px touch targets wherever a phone is meant.
 - **Words in both languages**, in `messages.ts` (`tr` and `en`, the same keys).
 
+`TabulaToolbar` and `TabulaWorkspace` follow the same rules: their own icons and menus, words beside
+the icons only where there is room, a finger's width on a touch screen. An application that wants
+the whole sheet takes the workspace; the example builds its own page from the parts.
+
 ### 2. Applications and examples (`examples/nuxt`, the CRM)
 
 - **Naive UI only through `App*` atoms** in `app/components/atoms/`: `AppButton`, never
@@ -463,8 +467,9 @@ and touch scroll the area as the browser scrolls it.
 
 - **In the packages**, every scroll area carries `tabula-scroll` from `theme.css`, which hides the
   browser's bar, and has a `ScrollThumbs` beside it in the same positioned parent, which draws
-  ours over its edges: the sheet, the filter's list of values, the editor's suggestions, the issue
-  list. A new one does both; `tabula-scroll` alone leaves an area with no bar at all.
+  ours over its edges: the filter's list of values, the editor's suggestions, the issue list. The
+  sheet's have strips of their own beside the cells (`lane`), since over its edges they covered what
+  was typed there. A new one does both; `tabula-scroll` alone leaves an area with no bar at all.
   `--tabula-scrollbar`, `--tabula-scrollbar-hover` and `--tabula-scrollbar-size` change them.
 - **In an application**, a scroll area of its own is an `AppScrollbar` (`x-scrollable` for one that
   scrolls sideways), as the CRM's. Areas Naive UI scrolls (`AppDrawer`, `AppModal`) draw their own
