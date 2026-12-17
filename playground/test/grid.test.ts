@@ -3523,6 +3523,8 @@ describe("filling", () => {
 			const notes = await column(page, "note", 3)
 
 			await put(page, "active", [true])
+			// Away from the sheet's edge, where a drag scrolls it: the columns are wider in some fonts.
+			await page.locator(".tabula-grid-scroller").evaluate(element => element.scrollTo({ left: 200 }))
 			await cell(page, 0, 7).click()
 			await dragHandle(page, cell(page, 2, 8), undefined, async () => {
 				// The preview is the whole block, not one way of it.
